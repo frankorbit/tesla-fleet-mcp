@@ -5,7 +5,6 @@ import { CN_DEFAULTS, ConfigError, loadConfig } from '../src/config.js'
 const baseEnv = {
   TESLA_CLIENT_ID: 'client-id',
   TESLA_CLIENT_SECRET: 'secret',
-  MCP_ACCESS_KEY: 'a'.repeat(32),
   TOKEN_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
 }
 const noKeychain = () => undefined
@@ -32,10 +31,15 @@ describe('loadConfig', () => {
     expect(config.clientSecret).toBe('from-keychain')
   })
 
-  it('rejects a missing client secret, a short access key and a bad encryption key', () => {
+  it('treats the invite code as optional but rejects a short one', () => {
+    expect(loadConfig(baseEnv, noKeychain).inviteCode).toBeUndefined()
+    expect(loadConfig({ ...baseEnv, INVITE_CODE: 'family-2026' }, noKeychain).inviteCode).toBe('family-2026')
+    expect(() => loadConfig({ ...baseEnv, INVITE_CODE: 'short' }, noKeychain)).toThrow(ConfigError)
+  })
+
+  it('rejects a missing client secret and a bad encryption key', () => {
     const { TESLA_CLIENT_SECRET: _omit, ...withoutSecret } = baseEnv
     expect(() => loadConfig(withoutSecret, noKeychain)).toThrow(ConfigError)
-    expect(() => loadConfig({ ...baseEnv, MCP_ACCESS_KEY: 'short' }, noKeychain)).toThrow(ConfigError)
     expect(() => loadConfig({ ...baseEnv, TOKEN_ENCRYPTION_KEY: 'abc' }, noKeychain)).toThrow(ConfigError)
   })
 

@@ -11,13 +11,22 @@ function jsonResult(data: unknown) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(data) }] }
 }
 
+/** 日志只记错误类型、状态码和网络错误码，不记 token、VIN 等内容。 */
+function describeError(error: unknown): string {
+  if (!(error instanceof Error)) return 'unknown'
+  const status = error instanceof TeslaApiError ? ` status=${error.status}` : ''
+  const authCode = error instanceof TeslaAuthError ? ` code=${error.code}` : ''
+  const cause = (error.cause as { code?: unknown } | undefined)?.code
+  return `${error.name}${status}${authCode}${typeof cause === 'string' ? ` cause=${cause}` : ''}`
+}
+
 /** 把可预期的失败转成结构化错误，供模型据此回复用户；不带上游原文。 */
-function errorResult(error: unknown) {
+function errorResult(error: unknown, loginUrl: string) {
   let code = 'remote_error'
   let hint: string | undefined
   if (error instanceof NotAuthorizedError || (error instanceof TeslaAuthError && error.code === 'login_required')) {
     code = 'auth_required'
-    hint = 'The Tesla account is not connected or the authorization expired. Ask the owner to sign in again.'
+    hint = `The Tesla authorization expired. Ask the owner to sign in again at ${loginUrl} and update the connector with the new personal key.`
   } else if (error instanceof TeslaApiError) {
     if (error.status === 401) code = 'auth_required'
     else if (error.status === 403) code = 'insufficient_scope'
@@ -30,16 +39,18 @@ function errorResult(error: unknown) {
   return { ...jsonResult({ error: { code, ...(hint ? { hint } : {}) } }), isError: true }
 }
 
-async function run(task: () => Promise<unknown>) {
+async function run(tool: string, loginUrl: string, task: () => Promise<unknown>) {
   try {
     return jsonResult(await task())
   } catch (error) {
-    return errorResult(error)
+    console.error(`[tool] ${tool} failed: ${describeError(error)}`)
+    return errorResult(error, loginUrl)
   }
 }
 
 /** 每个请求新建一个无状态 MCP server，只注册只读工具。 */
-export function createMcpServer(client: FleetClient): McpServer {
+export function createMcpServer(client: FleetClient, options: { loginUrl: string }): McpServer {
+  const { loginUrl } = options
   const server = new McpServer({ name: 'tesla-fleet-mcp', version: '0.1.0' })
 
   server.registerTool(
@@ -49,7 +60,7 @@ export function createMcpServer(client: FleetClient): McpServer {
         "List the owner's Tesla vehicles with VIN, display name and connectivity state (online, asleep or offline). Does not wake any vehicle.",
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    () => run(() => listVehicles(client)),
+    () => run('list_vehicles', loginUrl, () => listVehicles(client)),
   )
 
   server.registerTool(
@@ -67,7 +78,7 @@ export function createMcpServer(client: FleetClient): McpServer {
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    (args) => run(() => getVehicleStatus(client, args)),
+    (args) => run('get_vehicle_status', loginUrl, () => getVehicleStatus(client, args)),
   )
 
   return server

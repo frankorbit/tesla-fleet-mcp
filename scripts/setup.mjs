@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 生成本地配置 .env.local：随机访问 Key 与 token 加密密钥。不在终端打印任何密钥。
+// 生成本地配置 .env.local：随机 token 加密密钥。不在终端打印任何密钥。
 import { randomBytes } from 'node:crypto'
 import { existsSync, writeFileSync } from 'node:fs'
 
@@ -16,12 +16,13 @@ const lines = [
   '# Leave TESLA_CLIENT_SECRET unset on macOS to read it from the Keychain item',
   '# "tesla-fleet-client-secret" (see README). Set it here on other platforms.',
   '# TESLA_CLIENT_SECRET=',
-  `MCP_ACCESS_KEY=${randomBytes(32).toString('base64url')}`,
+  '# Optional: require this code on /auth/login (at least 8 characters).',
+  '# INVITE_CODE=',
   `TOKEN_ENCRYPTION_KEY=${randomBytes(32).toString('base64')}`,
   'PORT=3000',
   '# PUBLIC_BASE_URL=https://your-domain.example',
   '',
 ]
 writeFileSync(target, lines.join('\n'), { mode: 0o600, flag: 'wx' })
-console.log(`Created ${target} with a random MCP_ACCESS_KEY and TOKEN_ENCRYPTION_KEY.`)
+console.log(`Created ${target} with a random TOKEN_ENCRYPTION_KEY.`)
 if (clientId === 'your-tesla-client-id') console.log('Next: set TESLA_CLIENT_ID in .env.local.')

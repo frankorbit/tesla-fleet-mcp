@@ -5,7 +5,18 @@
 - **只读**：一期只申请 `vehicle_device_data` 权限，不能开锁、开空调或控制充电。
 - **不唤醒车辆**：默认读取车辆最近一次上报的缓存数据。只有车辆本来就在线时才读实时数据。服务从不调用 `wake_up`，不会耗电，也不占每天 15 次的唤醒配额。
 - **默认国区**：默认连接 `tesla.cn` 的接口，海外区域可以通过环境变量切换。
-- **一个服务对应一位车主**：特斯拉 token 加密保存在你自己的机器上，不经过任何第三方。
+- **多车主**：部署一份服务，家人朋友都能用自己的特斯拉账号接入。每位车主授权后拿到一个个人 Key，只能读到自己的车。
+- **自托管**：所有车主的特斯拉 token 都加密保存在你自己的服务器上，不经过其他第三方。
+
+## 车主怎么接入
+
+服务部署好之后，把登录页地址 `https://你的域名/auth/login` 发给车主。如果设置了邀请码，也一并发过去。车主按下面三步操作：
+
+1. 打开登录页，输入邀请码（如果有），点「去特斯拉授权」，登录特斯拉账号并同意授权。
+2. 成功页会显示 MCP 地址和**个人 Key**。个人 Key 只显示这一次，要当场复制保存。
+3. 在 Today 里添加自定义连接器：地址填 MCP 地址，认证方式选 Bearer token，值填个人 Key。
+
+个人 Key 丢了，或者 Today 提示需要重新授权时，再走一遍登录页就行。会生成新 Key，旧 Key 随即失效。不想用了，可以在 `https://你的域名/auth/disconnect` 输入个人 Key 断开连接，服务会删除这位车主的授权。也可以在特斯拉 App 里撤销第三方应用授权。
 
 > 本项目与特斯拉公司无关，不是官方产品。
 
@@ -50,7 +61,7 @@ security add-generic-password -a "$USER" -s tesla-fleet-client-secret -w
 
 其他系统可以在 `.env.local` 里设置 `TESLA_CLIENT_SECRET`。
 
-**2. 生成本地配置。** 这一步会生成 `.env.local`（权限 0600），里面包括随机的访问 Key `MCP_ACCESS_KEY` 和 token 加密密钥：
+**2. 生成本地配置。** 这一步会生成 `.env.local`（权限 0600），里面包括随机的 token 加密密钥：
 
 ```bash
 TESLA_CLIENT_ID=你的client_id npm run setup
@@ -81,9 +92,9 @@ npm run partner -- register 你的用户名.github.io
 npm run dev
 ```
 
-**5. 授权特斯拉账号。** 打开 <http://localhost:3000/auth/login>，输入 `.env.local` 里的 `MCP_ACCESS_KEY`，跳转到特斯拉登录并同意授权。看到「已连接特斯拉」就完成了。
+**5. 授权特斯拉账号。** 打开 <http://localhost:3000/auth/login>，跳转到特斯拉登录并同意授权。成功页会显示你的个人 Key，复制保存好。
 
-token 加密保存在 `data/tesla-token.enc`。之后服务会自动刷新 token，不需要重复登录。特斯拉的 refresh token 有效期 3 个月，只要期间服务用过一次就会自动续期。
+每位车主的 token 加密保存在 `data/users/` 下，个人 Key 只保存哈希，存在 `data/keys.json`。之后服务会自动刷新 token，不需要重复登录。特斯拉的 refresh token 有效期 3 个月，只要期间服务用过一次就会自动续期。
 
 **6. 测试工具。** 用 MCP Inspector 连接：
 
@@ -95,7 +106,7 @@ npx @modelcontextprotocol/inspector
 
 - Transport 选 Streamable HTTP。
 - URL 填 `http://localhost:3000/mcp`。
-- 添加请求头 `Authorization: Bearer <MCP_ACCESS_KEY>`。
+- 添加请求头 `Authorization: Bearer <个人 Key>`。
 
 ## 接入 Today 等远程客户端
 
@@ -106,7 +117,7 @@ Today 的自定义 MCP 只支持公网 HTTPS 地址，所以服务需要部署�
   ```bash
   fly apps create <app名>
   fly volumes create tesla_data --region nrt --size 1
-  fly secrets set TESLA_CLIENT_SECRET=... MCP_ACCESS_KEY=... TOKEN_ENCRYPTION_KEY=...
+  fly secrets set TESLA_CLIENT_SECRET=... TOKEN_ENCRYPTION_KEY=... INVITE_CODE=...
   fly deploy --ha=false
   ```
 
@@ -115,15 +126,15 @@ Today 的自定义 MCP 只支持公网 HTTPS 地址，所以服务需要部署�
   - `PUBLIC_BASE_URL=https://你的域名`
   - `TESLA_CLIENT_ID`
   - `TESLA_CLIENT_SECRET`
-  - `MCP_ACCESS_KEY`
   - `TOKEN_ENCRYPTION_KEY`
+  - `INVITE_CODE`（可选，建议设置）
 
   `DATA_DIR` 必须指向持久化磁盘。否则每次重启都会丢失授权，需要重新登录。
 - **临时隧道**：例如 `cloudflared tunnel --url http://localhost:3000`。授权仍然可以在本地 `localhost` 完成，隧道只用来对外暴露 `/mcp`。这种用法要设置：
   - `TESLA_REDIRECT_URI=http://localhost:3000/auth/callback`，让授权回调仍然走本地。
   - `HOST=0.0.0.0`，前提是隧道进程不在本机运行。
 
-在 Today 中添加自定义连接器，地址填 `https://你的域名/mcp`，认证方式选 Bearer token，值填 `MCP_ACCESS_KEY`。
+部署后按[车主怎么接入](#车主怎么接入)授权，拿到个人 Key 后在 Today 里添加连接器。
 
 ## 配置项
 
@@ -133,31 +144,35 @@ Today 的自定义 MCP 只支持公网 HTTPS 地址，所以服务需要部署�
 | --- | --- | --- |
 | `TESLA_CLIENT_ID` | 无，必填 | 开发者应用的 client id。 |
 | `TESLA_CLIENT_SECRET` | 读取钥匙串 `tesla-fleet-client-secret` | 开发者应用的 client secret。 |
-| `MCP_ACCESS_KEY` | 无，必填，至少 32 位 | MCP 客户端调用 `/mcp` 时使用的 Bearer。发起 `/auth/login` 授权也需要它。 |
-| `TOKEN_ENCRYPTION_KEY` | 无，必填 | 32 字节密钥的 base64 编码，用于加密保存的 token。 |
+| `INVITE_CODE` | 不设置 | 设置后，车主必须先输入邀请码才能发起授权，至少 8 位。不设置时，任何特斯拉车主都能接入。 |
+| `TOKEN_ENCRYPTION_KEY` | 无，必填 | 32 字节密钥的 base64 编码，用于加密所有车主的 token。更换这个密钥后，旧授权全部失效，车主重新走一遍登录页即可。 |
 | `PUBLIC_BASE_URL` | `http://localhost:$PORT` | 服务的对外地址。 |
 | `TESLA_REDIRECT_URI` | `$PUBLIC_BASE_URL/auth/callback` | 必须和开发者应用里填写的重定向 URI 一致。 |
 | `HOST` / `PORT` | 本地 `127.0.0.1` / `3000` | 监听地址和端口。公网部署时 `HOST` 默认是 `0.0.0.0`。 |
-| `DATA_DIR` | `data` | 加密 token 文件的存放目录。 |
+| `DATA_DIR` | `data` | 车主记录和 Key 索引的存放目录。 |
 | `TESLA_AUTHORIZE_URL` / `TESLA_TOKEN_URL` / `TESLA_FLEET_API_BASE_URL` | 国区地址 | 海外区域需要同时覆盖这三个，取值见 `.env.example`。 |
 
 ## 安全说明
 
-- 所有接口都需要 `MCP_ACCESS_KEY`，只有 `/healthz` 和授权登录页例外。比较时使用常量时间比较。
-- 发起特斯拉授权前必须输入访问 Key。否则服务部署到公网后，任何人都能把自己的特斯拉账号绑定到你的服务上。
-- 授权用的 `state` 一次有效，10 分钟后过期。
-- token 用 AES-256-GCM 加密后保存。文件权限 0600，目录权限 0700。
+- `/mcp`、`/auth/status` 和 `/auth/logout` 都要带个人 Key。每个 Key 只能访问对应车主自己的车。
+- 个人 Key 是 32 字节随机数，服务端只保存它的 sha256。Key 只在授权成功页出现一次，页面禁止缓存。
+- 同一车主重新授权会换新 Key，旧 Key 立即失效。
+- 服务部署在公网时，建议设置 `INVITE_CODE`，避免陌生人用你的开发者应用接入，消耗你的服务器资源。
+- 授权用的 `state` 绑定发起授权的浏览器（签名的 HttpOnly Cookie），一次有效，10 分钟后过期。别人刷登录接口不会挤掉你的授权，也没法把他自己的授权回调塞给你。
+- 每位车主的 token 单独用 AES-256-GCM 加密保存。文件权限 0600，目录权限 0700。
+- 你保管着所有车主的特斯拉授权，要像对待别人的车钥匙一样保护好 `TOKEN_ENCRYPTION_KEY` 和服务器。
 - 工具返回的结果只包含上面列出的字段，不会把特斯拉的原始响应转发给模型。服务不申请位置权限，也不读取位置。
 - 不要提交 `.env.local`、`data/` 和 `keys/`，这三个已经写进 `.gitignore`。
 
 ## 配额
 
-国区「发现级」套餐的配额是每辆车每天 200 次数据请求和 15 次唤醒。本服务从不唤醒车辆，正常对话用不完数据配额。超出配额时，工具会返回 `rate_limited`。
+国区「发现级」套餐的配额按车计算，每辆车每天 200 次数据请求和 15 次唤醒，车主之间互不影响。本服务从不唤醒车辆，正常对话用不完数据配额。超出配额时，工具会返回 `rate_limited`。
 
 ## 路线图
 
 - [ ] 车辆控制：锁车 / 解锁、空调、充电上限。需要申请 `vehicle_cmds` / `vehicle_charging_cmds` 权限，车主还要在车上添加虚拟钥匙（`https://tesla.com/_ak/你的域名`），并且需要 Vehicle Command Protocol 签名。
 - [ ] 位置（需要 `vehicle_location` 权限）。
+- [ ] 标准 MCP OAuth：车主在客户端里直接跳转授权，不用手动复制 Key。
 - [ ] 提供 Docker 镜像。
 
 ## 开发

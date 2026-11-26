@@ -13,7 +13,7 @@ export const CN_DEFAULTS = {
 export const DEFAULT_SCOPES = ['openid', 'offline_access', 'vehicle_device_data'] as const
 
 const DEFAULT_KEYCHAIN_SERVICE = 'tesla-fleet-client-secret'
-const MIN_ACCESS_KEY_LENGTH = 32
+const MIN_INVITE_CODE_LENGTH = 8
 
 export interface AppConfig {
   port: number
@@ -28,8 +28,8 @@ export interface AppConfig {
   tokenUrl: string
   fleetApiBaseUrl: string
   scopes: readonly string[]
-  /** MCP 客户端（如 Today）调用 /mcp 时携带的 Bearer，也是发起 /auth/login 的口令。 */
-  accessKey: string
+  /** 设置后，车主必须输入邀请码才能发起授权；不设则任何特斯拉车主都能自助接入。 */
+  inviteCode: string | undefined
   /** AES-256-GCM 密钥，用于加密落盘的特斯拉 token。 */
   tokenEncryptionKey: Buffer
 }
@@ -117,9 +117,9 @@ export function loadConfig(env: Env = process.env, readKeychain: KeychainReader 
       `TESLA_CLIENT_SECRET is not set and no macOS Keychain item "${keychainService}" was found.`,
     )
   }
-  const accessKey = requireEnv(env, 'MCP_ACCESS_KEY', 'Run `npm run setup` to generate one.')
-  if (accessKey.length < MIN_ACCESS_KEY_LENGTH) {
-    throw new ConfigError(`MCP_ACCESS_KEY must be at least ${MIN_ACCESS_KEY_LENGTH} characters.`)
+  const inviteCode = readEnv(env, 'INVITE_CODE')
+  if (inviteCode !== undefined && inviteCode.length < MIN_INVITE_CODE_LENGTH) {
+    throw new ConfigError(`INVITE_CODE must be at least ${MIN_INVITE_CODE_LENGTH} characters.`)
   }
 
   return {
@@ -138,7 +138,7 @@ export function loadConfig(env: Env = process.env, readKeychain: KeychainReader 
     fleetApiBaseUrl: (readEnv(env, 'TESLA_FLEET_API_BASE_URL') ?? CN_DEFAULTS.fleetApiBaseUrl)
       .replace(/\/+$/u, ''),
     scopes: DEFAULT_SCOPES,
-    accessKey,
+    inviteCode,
     tokenEncryptionKey: parseEncryptionKey(
       requireEnv(env, 'TOKEN_ENCRYPTION_KEY', 'Run `npm run setup` to generate one.'),
     ),

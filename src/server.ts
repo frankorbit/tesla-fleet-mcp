@@ -1,20 +1,26 @@
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import express, { type NextFunction, type Request, type Response } from 'express'
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { AppConfig } from './config.js'
 import { createMcpServer } from './mcp.js'
 import { FleetClient } from './tesla/fleet-client.js'
 import { buildAuthorizeUrl, exchangeCode, type Fetch } from './tesla/oauth.js'
-import type { TeslaSession } from './tesla/session.js'
+import { TeslaSession } from './tesla/session.js'
+import { MissingSubjectError, type UserStore } from './users/user-store.js'
 
 const STATE_TTL_MS = 10 * 60 * 1000
-const MAX_PENDING_STATES = 20
+const MAX_CONSUMED_STATES = 1000
+const STATE_COOKIE = 'tfm_oauth_state'
 
 /** 比较摘要而不是原文，长度不同也走常量时间。 */
 export function safeEqual(a: string, b: string): boolean {
   const left = createHash('sha256').update(a).digest()
   const right = createHash('sha256').update(b).digest()
   return timingSafeEqual(left, right)
+}
+
+export function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/gu, (char) => `&#${char.charCodeAt(0)};`)
 }
 
 function bearerToken(req: Request): string | undefined {
@@ -25,44 +31,87 @@ function bearerToken(req: Request): string | undefined {
 
 function page(title: string, body: string): string {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title>
-<style>body{font-family:system-ui,sans-serif;max-width:420px;margin:15vh auto;padding:0 16px;line-height:1.6}
-input,button{font:inherit;width:100%;box-sizing:border-box;padding:10px;margin-top:8px}</style>
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title>
+<style>body{font-family:system-ui,sans-serif;max-width:480px;margin:10vh auto;padding:0 16px;line-height:1.6;color:#111}
+input,button{font:inherit;width:100%;box-sizing:border-box;padding:10px;margin-top:8px}
+code{word-break:break-all;background:#f3f3f3;padding:2px 4px;border-radius:4px}
+.warn{background:#fff6e5;border:1px solid #f0c36d;border-radius:8px;padding:8px 12px}
+.muted{color:#666;font-size:14px}</style>
 </head><body>${body}</body></html>`
 }
 
-/** 授权 state：一次性、10 分钟过期、只保留最近 20 个，防止被刷爆内存。 */
-class PendingStates {
-  private readonly states = new Map<string, number>()
+function readCookie(req: Request, name: string): string | undefined {
+  for (const part of (req.get('cookie') ?? '').split(';')) {
+    const [key, ...rest] = part.trim().split('=')
+    if (key === name) return rest.join('=')
+  }
+  return undefined
+}
 
-  issue(now = Date.now()): string {
-    for (const [state, expiresAt] of this.states) {
-      if (expiresAt <= now) this.states.delete(state)
-    }
-    while (this.states.size >= MAX_PENDING_STATES) {
-      const oldest = this.states.keys().next().value
-      if (oldest === undefined) break
-      this.states.delete(oldest)
-    }
+/**
+ * 授权 state 绑定发起授权的浏览器：state 本身发给特斯拉，签名后的「state.过期时间.签名」放进
+ * HttpOnly Cookie。回调时两者必须一致且未过期。服务端不再维护待用 state 池，别人刷登录接口
+ * 挤不掉真实车主的授权；也挡住了把攻击者自己的授权回调塞给车主的登录 CSRF。
+ * 已用过的 state 记一小段时间防重放，这个集合被挤满只影响重放防护，不影响正常授权。
+ */
+class OAuthStates {
+  private readonly consumed = new Map<string, number>()
+
+  constructor(private readonly secret: Buffer) {}
+
+  issue(now = Date.now()): { state: string; cookie: string } {
     const state = randomBytes(24).toString('base64url')
-    this.states.set(state, now + STATE_TTL_MS)
-    return state
+    const expiresAt = now + STATE_TTL_MS
+    return { state, cookie: `${state}.${expiresAt}.${this.sign(`${state}.${expiresAt}`)}` }
   }
 
-  consume(state: string, now = Date.now()): boolean {
-    const expiresAt = this.states.get(state)
-    this.states.delete(state)
-    return expiresAt !== undefined && expiresAt > now
+  consume(state: string, cookie: string | undefined, now = Date.now()): boolean {
+    const [cookieState, expiresRaw, signature, ...extra] = (cookie ?? '').split('.')
+    if (!cookieState || !expiresRaw || !signature || extra.length > 0) return false
+    const expiresAt = Number(expiresRaw)
+    if (!safeEqual(signature, this.sign(`${cookieState}.${expiresRaw}`))) return false
+    if (!Number.isFinite(expiresAt) || expiresAt <= now || !safeEqual(cookieState, state)) return false
+
+    for (const [used, until] of this.consumed) {
+      if (until <= now) this.consumed.delete(used)
+    }
+    if (this.consumed.has(state)) return false
+    while (this.consumed.size >= MAX_CONSUMED_STATES) {
+      const oldest = this.consumed.keys().next().value
+      if (oldest === undefined) break
+      this.consumed.delete(oldest)
+    }
+    this.consumed.set(state, expiresAt)
+    return true
+  }
+
+  private sign(value: string): string {
+    return createHmac('sha256', this.secret).update(value).digest('base64url')
   }
 }
 
-export function createApp(input: { config: AppConfig; session: TeslaSession; fetcher?: Fetch }) {
-  const { config, session } = input
+export function createApp(input: { config: AppConfig; users: UserStore; fetcher?: Fetch }) {
+  const { config, users } = input
   const fetcher = input.fetcher ?? fetch
-  const client = new FleetClient(config.fleetApiBaseUrl, session, fetcher)
-  const pendingStates = new PendingStates()
-  const app = express()
+  // state 签名密钥由 token 加密密钥派生，不需要额外配置。
+  const oauthStates = new OAuthStates(
+    createHmac('sha256', config.tokenEncryptionKey).update('tesla-fleet-mcp/oauth-state').digest(),
+  )
+  const secureCookie = config.publicBaseUrl.startsWith('https:') ? '; Secure' : ''
+  const loginUrl = `${config.publicBaseUrl}/auth/login`
+  const mcpUrl = `${config.publicBaseUrl}/mcp`
+  // 每位车主一个 TeslaSession，保证同一车主同一时刻只有一个 refresh 在途。
+  const sessions = new Map<string, TeslaSession>()
+  const sessionFor = (userId: string) => {
+    let session = sessions.get(userId)
+    if (!session) {
+      session = new TeslaSession(config, users.tokenStore(userId), fetcher)
+      sessions.set(userId, session)
+    }
+    return session
+  }
 
+  const app = express()
   app.disable('x-powered-by')
   app.use((_req, res, next) => {
     res.set('X-Content-Type-Options', 'nosniff')
@@ -70,12 +119,14 @@ export function createApp(input: { config: AppConfig; session: TeslaSession; fet
     next()
   })
 
-  const requireAccessKey = (req: Request, res: Response, next: NextFunction) => {
+  const requireUser = async (req: Request, res: Response, next: NextFunction) => {
     const token = bearerToken(req)
-    if (!token || !safeEqual(token, config.accessKey)) {
-      res.status(401).set('WWW-Authenticate', 'Bearer').json({ error: 'unauthorized' })
+    const userId = token ? await users.findUserIdByKey(token) : null
+    if (!userId) {
+      res.status(401).set('WWW-Authenticate', 'Bearer').json({ error: 'unauthorized', login: loginUrl })
       return
     }
+    res.locals['userId'] = userId
     next()
   }
 
@@ -83,31 +134,45 @@ export function createApp(input: { config: AppConfig; session: TeslaSession; fet
     res.json({ ok: true })
   })
 
-  // 发起授权需要访问 Key：否则公网上任何人都能把自己的特斯拉账号绑到这个服务上。
   app.get('/auth/login', (_req, res) => {
+    const invite = config.inviteCode
+      ? '<input type="password" name="invite" autocomplete="off" placeholder="邀请码" required>'
+      : ''
     res.type('html').send(page(
       '连接特斯拉',
-      `<h1>连接特斯拉</h1><p>输入服务的访问 Key，然后跳转到特斯拉登录授权。</p>
-<form method="post" action="/auth/login"><input type="password" name="key" autocomplete="off" placeholder="MCP_ACCESS_KEY" required>
-<button type="submit">去特斯拉授权</button></form>`,
+      `<h1>连接特斯拉</h1>
+<p>用特斯拉账号授权后，你会拿到一个<strong>个人 Key</strong>，用来在 Today 等 AI 助手里查询你的车辆状态。</p>
+<p class="muted">只读：只能查看电量、续航、空调、车锁和车门车窗，不能控制车辆，也不会唤醒车辆。</p>
+<form method="post" action="/auth/login">${invite}<button type="submit">去特斯拉授权</button></form>
+<p class="muted">不想用了？<a href="/auth/disconnect">断开连接</a></p>`,
     ))
   })
 
   app.post('/auth/login', express.urlencoded({ extended: false, limit: '2kb' }), (req, res) => {
-    const key = typeof req.body?.key === 'string' ? req.body.key : ''
-    if (!key || !safeEqual(key, config.accessKey)) {
-      res.status(401).type('html').send(page('访问 Key 不正确', '<h1>访问 Key 不正确</h1><p><a href="/auth/login">重试</a></p>'))
-      return
+    if (config.inviteCode) {
+      const invite = typeof req.body?.invite === 'string' ? req.body.invite : ''
+      if (!invite || !safeEqual(invite, config.inviteCode)) {
+        res.status(401).type('html').send(page('邀请码不正确', '<h1>邀请码不正确</h1><p><a href="/auth/login">重试</a></p>'))
+        return
+      }
     }
-    res.redirect(303, buildAuthorizeUrl(config, pendingStates.issue()))
+    const { state, cookie } = oauthStates.issue()
+    // 特斯拉回调是顶层 GET 跳转，SameSite=Lax 的 Cookie 会随之带上。
+    res.set(
+      'Set-Cookie',
+      `${STATE_COOKIE}=${cookie}; Path=/auth/callback; Max-Age=${STATE_TTL_MS / 1000}; HttpOnly; SameSite=Lax${secureCookie}`,
+    )
+    res.redirect(303, buildAuthorizeUrl(config, state))
   })
 
   app.get('/auth/callback', async (req, res) => {
     const state = typeof req.query['state'] === 'string' ? req.query['state'] : ''
     const code = typeof req.query['code'] === 'string' ? req.query['code'] : ''
     const error = typeof req.query['error'] === 'string' ? req.query['error'] : ''
-    if (!state || !pendingStates.consume(state)) {
-      res.status(400).type('html').send(page('授权已失效', '<h1>授权已失效</h1><p>请从 <a href="/auth/login">/auth/login</a> 重新发起。</p>'))
+    const stateCookie = readCookie(req, STATE_COOKIE)
+    res.set('Set-Cookie', `${STATE_COOKIE}=; Path=/auth/callback; Max-Age=0; HttpOnly; SameSite=Lax${secureCookie}`)
+    if (!state || !oauthStates.consume(state, stateCookie)) {
+      res.status(400).type('html').send(page('授权已失效', '<h1>授权已失效</h1><p>授权链接已过期，或不是在这个浏览器里发起的。请从 <a href="/auth/login">这里</a> 重新发起。</p>'))
       return
     }
     if (error || !code) {
@@ -115,26 +180,70 @@ export function createApp(input: { config: AppConfig; session: TeslaSession; fet
       res.status(400).type('html').send(page('授权未完成', `<h1>授权未完成</h1><p>特斯拉返回：${safeError}</p>`))
       return
     }
+    let issued: { userId: string; key: string }
     try {
-      await session.connect(await exchangeCode(config, code, fetcher))
-      res.type('html').send(page('已连接特斯拉', '<h1>已连接特斯拉</h1><p>可以关闭这个页面，回到你的 AI 助手里使用了。</p>'))
-    } catch {
-      res.status(502).type('html').send(page('授权失败', '<h1>授权失败</h1><p>换取 token 失败，请稍后重试。</p>'))
+      issued = await users.connect(await exchangeCode(config, code, fetcher))
+    } catch (failure) {
+      const reason = failure instanceof MissingSubjectError ? '无法识别特斯拉账号' : '换取 token 失败'
+      console.error(`[auth] callback failed: ${failure instanceof Error ? failure.name : 'unknown'}`)
+      res.status(502).type('html').send(page('授权失败', `<h1>授权失败</h1><p>${reason}，请稍后<a href="/auth/login">重试</a>。</p>`))
+      return
     }
+    // 旧会话里可能缓存着刷新中的旧 token，换掉。
+    sessions.delete(issued.userId)
+    // 个人 Key 只在这一页出现一次，禁止缓存。
+    res.set('Cache-Control', 'no-store').type('html').send(page(
+      '已连接特斯拉',
+      `<h1>已连接特斯拉</h1>
+<p>在 Today 里添加自定义连接器，按下面填写：</p>
+<p>地址<br><code>${escapeHtml(mcpUrl)}</code></p>
+<p>认证方式：Bearer token，值填你的个人 Key：</p>
+<input id="key" readonly value="${escapeHtml(issued.key)}" onclick="this.select()">
+<button type="button" onclick="navigator.clipboard.writeText(document.getElementById('key').value).then(()=>{this.textContent='已复制'})">复制个人 Key</button>
+<p class="warn">这个 Key 只显示这一次，请现在保存好。它能读取你的车辆状态，不要发给别人。重新授权会生成新 Key，旧 Key 随即失效。</p>`,
+    ))
   })
 
-  app.get('/auth/status', requireAccessKey, async (_req, res) => {
-    res.json(await session.status())
+  app.get('/auth/status', requireUser, async (_req, res) => {
+    res.json(await sessionFor(String(res.locals['userId'])).status())
   })
 
-  app.post('/auth/logout', requireAccessKey, async (_req, res) => {
-    await session.disconnect()
+  const disconnect = async (userId: string) => {
+    await users.remove(userId)
+    sessions.delete(userId)
+  }
+
+  app.post('/auth/logout', requireUser, async (_req, res) => {
+    await disconnect(String(res.locals['userId']))
     res.json({ connected: false })
   })
 
-  app.post('/mcp', requireAccessKey, express.json({ limit: '1mb' }), async (req, res) => {
+  // 给不会调 API 的车主用：输入个人 Key 断开并删除授权。
+  app.get('/auth/disconnect', (_req, res) => {
+    res.type('html').send(page(
+      '断开特斯拉',
+      `<h1>断开特斯拉</h1><p>输入你的个人 Key，服务会删除你的特斯拉授权，Key 随即失效。</p>
+<form method="post" action="/auth/disconnect"><input type="password" name="key" autocomplete="off" placeholder="个人 Key" required>
+<button type="submit">断开并删除</button></form>
+<p class="muted">也可以在特斯拉 App 的「账户 → 第三方应用」里撤销授权。</p>`,
+    ))
+  })
+
+  app.post('/auth/disconnect', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {
+    const key = typeof req.body?.key === 'string' ? req.body.key.trim() : ''
+    const userId = key ? await users.findUserIdByKey(key) : null
+    if (!userId) {
+      res.status(401).type('html').send(page('Key 不正确', '<h1>Key 不正确</h1><p><a href="/auth/disconnect">重试</a></p>'))
+      return
+    }
+    await disconnect(userId)
+    res.type('html').send(page('已断开', '<h1>已断开</h1><p>你的特斯拉授权已删除，个人 Key 已失效。</p>'))
+  })
+
+  app.post('/mcp', requireUser, express.json({ limit: '1mb' }), async (req, res) => {
+    const client = new FleetClient(config.fleetApiBaseUrl, sessionFor(String(res.locals['userId'])), fetcher)
     // 无状态：每个请求新建 server 与 transport，请求结束即释放。
-    const server = createMcpServer(client)
+    const server = createMcpServer(client, { loginUrl })
     // 不传 sessionIdGenerator 即无状态模式（等同 SDK 文档里的 `sessionIdGenerator: undefined`）。
     const transport = new StreamableHTTPServerTransport({})
     res.on('close', () => {
@@ -151,7 +260,7 @@ export function createApp(input: { config: AppConfig; session: TeslaSession; fet
     }
   })
 
-  app.all('/mcp', requireAccessKey, (_req, res) => {
+  app.all('/mcp', requireUser, (_req, res) => {
     res.status(405).set('Allow', 'POST').json({ error: 'method_not_allowed' })
   })
 

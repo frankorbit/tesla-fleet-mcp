@@ -10,7 +10,7 @@ export class NotAuthorizedError extends Error {
 }
 
 /**
- * 管理当前车主的 access token：快过期时刷新并保存轮换后的 refresh token。
+ * 管理单个车主的 access token：快过期时刷新并保存轮换后的 refresh token。
  * 同一时刻只允许一个刷新在途（refresh token 单次使用，并发刷新会把彼此作废）。
  */
 export class TeslaSession {
@@ -26,14 +26,6 @@ export class TeslaSession {
   async status(): Promise<{ connected: boolean; scopes?: string[]; expiresAt?: string }> {
     const token = await this.store.load()
     return token ? { connected: true, scopes: token.scopes, expiresAt: token.expiresAt } : { connected: false }
-  }
-
-  async connect(token: StoredToken): Promise<void> {
-    await this.store.save(token)
-  }
-
-  async disconnect(): Promise<void> {
-    await this.store.clear()
   }
 
   async getAccessToken(options: { forceRefresh?: boolean } = {}): Promise<string> {

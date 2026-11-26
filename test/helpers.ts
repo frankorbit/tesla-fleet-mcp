@@ -4,8 +4,6 @@ import { vi } from 'vitest'
 import { type AppConfig, DEFAULT_SCOPES } from '../src/config.js'
 import type { StoredToken, TokenStore } from '../src/tesla/token-store.js'
 
-export const ACCESS_KEY = 'k'.repeat(40)
-
 export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
     port: 3000,
@@ -19,7 +17,7 @@ export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     tokenUrl: 'https://auth.tesla.cn/oauth2/v3/token',
     fleetApiBaseUrl: 'https://fleet-api.prd.cn.vn.cloud.tesla.cn',
     scopes: DEFAULT_SCOPES,
-    accessKey: ACCESS_KEY,
+    inviteCode: undefined,
     tokenEncryptionKey: randomBytes(32),
     ...overrides,
   }
