@@ -43,6 +43,13 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...baseEnv, TOKEN_ENCRYPTION_KEY: 'abc' }, noKeychain)).toThrow(ConfigError)
   })
 
+  it('reads custom scopes but always requires openid and offline_access', () => {
+    expect(loadConfig(baseEnv, noKeychain).scopes).toContain('vehicle_location')
+    expect(loadConfig({ ...baseEnv, TESLA_SCOPES: 'openid, offline_access vehicle_device_data' }, noKeychain).scopes)
+      .toEqual(['openid', 'offline_access', 'vehicle_device_data'])
+    expect(() => loadConfig({ ...baseEnv, TESLA_SCOPES: 'openid vehicle_device_data' }, noKeychain)).toThrow(ConfigError)
+  })
+
   it('rejects plain http outside localhost', () => {
     expect(() => loadConfig({ ...baseEnv, PUBLIC_BASE_URL: 'http://car.example.com' }, noKeychain)).toThrow(
       ConfigError,

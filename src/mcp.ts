@@ -3,7 +3,14 @@ import { z } from 'zod'
 import { TeslaApiError, type FleetClient } from './tesla/fleet-client.js'
 import { TeslaAuthError } from './tesla/oauth.js'
 import { NotAuthorizedError } from './tesla/session.js'
-import { getVehicleStatus, listVehicles } from './tools.js'
+import {
+  findNearbyChargers,
+  getAccountInfo,
+  getRecentAlerts,
+  getReleaseNotes,
+  getVehicleStatus,
+  listVehicles,
+} from './tools.js'
 
 const VIN_PATTERN = /^[A-HJ-NPR-Z0-9]{17}$/u
 
@@ -48,7 +55,7 @@ async function run(tool: string, loginUrl: string, task: () => Promise<unknown>)
   }
 }
 
-/** 每个请求新建一个无状态 MCP server，只注册只读工具。 */
+/** 每个请求新建一个无状态 MCP server，只注册只读工具，任何工具都不唤醒或控制车辆。 */
 export function createMcpServer(client: FleetClient, options: { loginUrl: string }): McpServer {
   const { loginUrl } = options
   const server = new McpServer({ name: 'tesla-fleet-mcp', version: '0.1.0' })
@@ -57,28 +64,74 @@ export function createMcpServer(client: FleetClient, options: { loginUrl: string
     'list_vehicles',
     {
       description:
-        "List the owner's Tesla vehicles with VIN, display name and connectivity state (online, asleep or offline). Does not wake any vehicle.",
+        "List the owner's Tesla vehicles with VIN, display name, connectivity state (online, asleep or offline) and whether each is in service. Does not wake any vehicle.",
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     () => run('list_vehicles', loginUrl, () => listVehicles(client)),
   )
 
+  const vinInput = z.string().trim().regex(VIN_PATTERN).describe(
+    'Vehicle VIN from list_vehicles. Omit when the owner has exactly one vehicle.',
+  ).optional()
+  const readOnly = { readOnlyHint: true, openWorldHint: true }
+
   server.registerTool(
     'get_vehicle_status',
     {
       description:
-        "Read a Tesla vehicle's battery, range (km), charging, cabin climate, lock, door, window and trunk status. Never wakes the vehicle: by default it returns the last data the vehicle reported, which may be hours old, so tell the user each block's updatedAt. Use freshness='live' only when the user asks for current data; it reads live data only if the vehicle is already online. When source is 'unavailable', say no recent data exists because the vehicle is asleep or offline. If the result has error 'vehicle_required', ask which vehicle and pass its VIN.",
+        "Read everything Tesla reports about a vehicle: battery, range (km), charging details, cabin climate and seat heaters, location, speed and gear, odometer (km), software version and pending update, tire pressures (bar), locks, doors, windows, trunks, sentry mode and vehicle configuration. The top level is a summary; `details` holds every field per section (snake_case, ranges in km, times in ISO). Never wakes the vehicle: if it is online the data is live, otherwise it is the last report, which may be hours old, so mention updatedAt. The last report may omit location, odometer and configuration. When source is 'unavailable', say the vehicle is asleep or offline with no recent data. Follow any `notes`. If the result has error 'vehicle_required', ask which vehicle and pass its VIN.",
       inputSchema: {
-        vin: z.string().trim().regex(VIN_PATTERN).describe(
-          'Vehicle VIN from list_vehicles. Omit when the owner has exactly one vehicle.',
-        ).optional(),
-        freshness: z.enum(['cached', 'live']).describe(
-          "'cached' (default) returns the last reported data; 'live' reads current data when the vehicle is online.",
+        vin: vinInput,
+        freshness: z.enum(['auto', 'cached']).describe(
+          "'auto' (default) reads live data when the vehicle is online, otherwise the last report. 'cached' always returns the last report.",
         ).optional(),
       },
-      annotations: { readOnlyHint: true, openWorldHint: true },
+      annotations: readOnly,
     },
-    (args) => run('get_vehicle_status', loginUrl, () => getVehicleStatus(client, args)),
+    (args) => run('get_vehicle_status', loginUrl, () => getVehicleStatus(client, args, { loginUrl })),
+  )
+
+  server.registerTool(
+    'get_release_notes',
+    {
+      description:
+        "Read the vehicle's installed software version, any downloaded update waiting to install, and the release notes describing new features.",
+      inputSchema: { vin: vinInput },
+      annotations: readOnly,
+    },
+    (args) => run('get_release_notes', loginUrl, () => getReleaseNotes(client, args)),
+  )
+
+  server.registerTool(
+    'get_recent_alerts',
+    {
+      description:
+        'Read recent vehicle alerts and warnings (for example faults or service reminders) with their time and message.',
+      inputSchema: { vin: vinInput },
+      annotations: readOnly,
+    },
+    (args) => run('get_recent_alerts', loginUrl, () => getRecentAlerts(client, args)),
+  )
+
+  server.registerTool(
+    'find_nearby_chargers',
+    {
+      description:
+        'List Superchargers and destination chargers near the vehicle with distance (km) and available stalls. Only works while the vehicle is online; does not wake it.',
+      inputSchema: { vin: vinInput },
+      annotations: readOnly,
+    },
+    (args) => run('find_nearby_chargers', loginUrl, () => findNearbyChargers(client, args)),
+  )
+
+  server.registerTool(
+    'get_account_info',
+    {
+      description:
+        "Read the owner's Tesla account profile, vehicle orders with delivery status, and the additional drivers each vehicle is shared with.",
+      annotations: readOnly,
+    },
+    () => run('get_account_info', loginUrl, () => getAccountInfo(client, { loginUrl })),
   )
 
   return server

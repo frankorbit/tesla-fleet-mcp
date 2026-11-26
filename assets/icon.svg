@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1e293b"/>
+      <stop offset="1" stop-color="#0b1120"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#22c55e"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+
+  <!-- 电动车侧面剪影 -->
+  <path d="M84 338 L84 302 Q84 280 108 275 L170 264 Q214 206 270 198 L330 198 Q370 201 396 236 L418 264 Q436 271 436 296 L436 338 Q436 350 424 350 L96 350 Q84 350 84 338 Z" fill="#f8fafc"/>
+  <!-- 车窗 -->
+  <path d="M194 264 Q226 222 266 216 L294 216 L294 264 Z" fill="#334155"/>
+  <path d="M310 216 L330 216 Q360 219 380 246 L392 264 L310 264 Z" fill="#334155"/>
+  <!-- 轮拱与车轮 -->
+  <circle cx="164" cy="350" r="46" fill="url(#bg)"/>
+  <circle cx="358" cy="350" r="46" fill="url(#bg)"/>
+  <circle cx="164" cy="350" r="34" fill="#f8fafc"/>
+  <circle cx="358" cy="350" r="34" fill="#f8fafc"/>
+  <circle cx="164" cy="350" r="14" fill="#1e293b"/>
+  <circle cx="358" cy="350" r="14" fill="#1e293b"/>
+
+  <!-- 闪电徽章：代表电量与实时状态 -->
+  <circle cx="392" cy="128" r="62" fill="url(#bolt)"/>
+  <path d="M402 84 L362 136 L388 136 L378 172 L422 118 L396 118 Z" fill="#0b1120"/>
+</svg>

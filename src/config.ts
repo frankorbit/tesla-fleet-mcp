@@ -9,9 +9,14 @@ export const CN_DEFAULTS = {
   fleetApiBaseUrl: 'https://fleet-api.prd.cn.vn.cloud.tesla.cn',
 } as const
 
-/** 一期只读。openid + offline_access 缺一个就拿不到 refresh token。 */
-export const DEFAULT_SCOPES = ['openid', 'offline_access', 'vehicle_device_data'] as const
+/**
+ * 只读的全部数据权限：车辆数据、车辆位置、账号资料。不含任何控车权限。
+ * openid + offline_access 缺一个就拿不到 refresh token。
+ */
+export const DEFAULT_SCOPES = ['openid', 'offline_access', 'user_data', 'vehicle_device_data', 'vehicle_location'] as const
 
+/** 拿 refresh token 必需的两项，TESLA_SCOPES 自定义时也必须包含。 */
+const REQUIRED_SCOPES = ['openid', 'offline_access']
 const DEFAULT_KEYCHAIN_SERVICE = 'tesla-fleet-client-secret'
 const MIN_INVITE_CODE_LENGTH = 8
 
@@ -90,6 +95,15 @@ function isLocalHost(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1'
 }
 
+/** TESLA_SCOPES 用空格或逗号分隔；开发者应用没开的权限可以从这里去掉，不用改代码。 */
+function parseScopes(raw: string | undefined): readonly string[] {
+  if (!raw) return DEFAULT_SCOPES
+  const scopes = [...new Set(raw.split(/[\s,]+/u).filter(Boolean))]
+  const missing = REQUIRED_SCOPES.filter((scope) => !scopes.includes(scope))
+  if (missing.length) throw new ConfigError(`TESLA_SCOPES must include ${missing.join(' and ')}.`)
+  return scopes
+}
+
 function parseHttpsUrl(name: string, raw: string): string {
   let url: URL
   try {
@@ -137,7 +151,7 @@ export function loadConfig(env: Env = process.env, readKeychain: KeychainReader 
     tokenUrl: readEnv(env, 'TESLA_TOKEN_URL') ?? CN_DEFAULTS.tokenUrl,
     fleetApiBaseUrl: (readEnv(env, 'TESLA_FLEET_API_BASE_URL') ?? CN_DEFAULTS.fleetApiBaseUrl)
       .replace(/\/+$/u, ''),
-    scopes: DEFAULT_SCOPES,
+    scopes: parseScopes(readEnv(env, 'TESLA_SCOPES')),
     inviteCode,
     tokenEncryptionKey: parseEncryptionKey(
       requireEnv(env, 'TOKEN_ENCRYPTION_KEY', 'Run `npm run setup` to generate one.'),

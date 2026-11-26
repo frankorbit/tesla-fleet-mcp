@@ -192,7 +192,7 @@ describe('HTTP server', () => {
     expect(await users.count()).toBe(0)
   })
 
-  it('lists the two read-only tools over MCP', async () => {
+  it('lists only read-only tools over MCP', async () => {
     const { base } = await start()
     const { key } = await signIn(base, 'code-a')
     const res = await fetch(`${base}/mcp`, {
@@ -209,7 +209,14 @@ describe('HTTP server', () => {
     const payload = JSON.parse(text.split('\n').find((line) => line.startsWith('data: '))?.slice(6) ?? text) as {
       result: { tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }> }
     }
-    expect(payload.result.tools.map((tool) => tool.name).sort()).toEqual(['get_vehicle_status', 'list_vehicles'])
+    expect(payload.result.tools.map((tool) => tool.name).sort()).toEqual([
+      'find_nearby_chargers',
+      'get_account_info',
+      'get_recent_alerts',
+      'get_release_notes',
+      'get_vehicle_status',
+      'list_vehicles',
+    ])
     expect(payload.result.tools.every((tool) => tool.annotations?.readOnlyHint === true)).toBe(true)
   })
 

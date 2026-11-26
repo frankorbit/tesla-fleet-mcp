@@ -1,7 +1,15 @@
 import { describe, expect, it, vi } from 'vitest'
 import { FleetClient } from '../src/tesla/fleet-client.js'
 import { TeslaSession } from '../src/tesla/session.js'
-import { getVehicleStatus, listVehicles, projectVehicleStatus } from '../src/tools.js'
+import {
+  findNearbyChargers,
+  getAccountInfo,
+  getReleaseNotes,
+  getVehicleStatus,
+  listVehicles,
+  projectVehicleStatus,
+  sanitize,
+} from '../src/tools.js'
 import { json, MemoryTokenStore, testConfig, validToken } from './helpers.js'
 
 const BASE = 'https://fleet-api.prd.cn.vn.cloud.tesla.cn'
@@ -11,7 +19,7 @@ const VIN_2 = 'LRW3E7FA0NC000002'
 type Route = (url: URL, init?: RequestInit) => Response
 
 /** 按 Fleet API 路径返回预设响应；未登记的路径直接让测试失败。 */
-function fleet(routes: Record<string, Route | Response | (() => Response)>) {
+function fleet(routes: Record<string, Route | Response | (() => Response)>, token = validToken()) {
   const calls: string[] = []
   const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input))
@@ -22,7 +30,7 @@ function fleet(routes: Record<string, Route | Response | (() => Response)>) {
     if (route instanceof Response) return route.clone()
     return route.length === 0 ? (route as () => Response)() : (route as Route)(url, init)
   })
-  const session = new TeslaSession(testConfig(), new MemoryTokenStore(validToken()), fetcher)
+  const session = new TeslaSession(testConfig(), new MemoryTokenStore(token), fetcher)
   return { client: new FleetClient(BASE, session, fetcher), calls, fetcher }
 }
 
@@ -118,7 +126,7 @@ describe('getVehicleStatus', () => {
     expect(await getVehicleStatus(client, {})).toEqual({ error: 'no_vehicles', vehicles: [] })
   })
 
-  it('reads live data only for the three requested endpoints when online', async () => {
+  it('reads every data section live by default when the vehicle is online', async () => {
     let liveUrl: URL | undefined
     const { client } = fleet({
       [`vehicles/${VIN}`]: json(200, { response: { vin: VIN, state: 'online' } }),
@@ -128,8 +136,10 @@ describe('getVehicleStatus', () => {
       },
     })
 
-    expect(await getVehicleStatus(client, { vin: VIN, freshness: 'live' })).toMatchObject({ source: 'live' })
-    expect(liveUrl?.searchParams.get('endpoints')).toBe('charge_state;climate_state;vehicle_state')
+    expect(await getVehicleStatus(client, { vin: VIN })).toMatchObject({ source: 'live' })
+    expect(liveUrl?.searchParams.get('endpoints')).toBe(
+      'charge_state;climate_state;closures_state;drive_state;location_data;vehicle_config;vehicle_state',
+    )
   })
 
   it('falls back to cached data when the vehicle falls asleep mid-request (408)', async () => {
@@ -138,7 +148,7 @@ describe('getVehicleStatus', () => {
       [`vehicles/${VIN}/vehicle_data`]: json(408),
       [`vehicles/${VIN}/vehicle_data_cached`]: json(200, { response: sampleData }),
     })
-    expect(await getVehicleStatus(client, { vin: VIN, freshness: 'live' })).toMatchObject({ source: 'cached' })
+    expect(await getVehicleStatus(client, { vin: VIN, })).toMatchObject({ source: 'cached' })
   })
 
   it('does not read live data for a sleeping vehicle even when asked', async () => {
@@ -146,7 +156,7 @@ describe('getVehicleStatus', () => {
       [`vehicles/${VIN}`]: json(200, { response: { vin: VIN, state: 'asleep' } }),
       [`vehicles/${VIN}/vehicle_data_cached`]: json(200, { response: sampleData }),
     })
-    expect(await getVehicleStatus(client, { vin: VIN, freshness: 'live' })).toMatchObject({ source: 'cached' })
+    expect(await getVehicleStatus(client, { vin: VIN, })).toMatchObject({ source: 'cached' })
     expect(calls).not.toContain(`vehicles/${VIN}/vehicle_data`)
   })
 
@@ -185,5 +195,165 @@ describe('getVehicleStatus', () => {
     expect(await listVehicles(client)).toMatchObject({ count: 1 })
     expect(attempt).toBe(2)
     expect(store.token?.refreshToken).toBe('refresh-2')
+  })
+})
+
+describe('sanitize', () => {
+  it('keeps every field, converts units and times, and drops ids, tokens and nulls', () => {
+    expect(sanitize({
+      id: 1,
+      tokens: ['secret'],
+      battery_range: 100,
+      odometer: 10,
+      speed: 60,
+      charge_rate: 0,
+      timestamp: 1_764_000_000_000,
+      gps_as_of: 1_764_000_000,
+      inside_temp: null,
+      software_update: { status: 'available', version: '2026.44.1', image_url: 'https://x' },
+      new_firmware_field: 'kept',
+    })).toEqual({
+      battery_range_km: 160.9,
+      odometer_km: 16.1,
+      speed_kmh: 96.6,
+      charge_rate_kmh: 0,
+      timestamp: new Date(1_764_000_000_000).toISOString(),
+      gps_as_of: new Date(1_764_000_000_000).toISOString(),
+      software_update: { status: 'available', version: '2026.44.1' },
+      new_firmware_field: 'kept',
+    })
+  })
+})
+
+describe('full vehicle data', () => {
+  const liveData = {
+    ...sampleData,
+    drive_state: { shift_state: 'P', speed: null, timestamp: 1_764_000_000_000 },
+    location_data: { latitude: 31.23, longitude: 121.47, heading: 90, gps_as_of: 1_764_000_000 },
+    vehicle_state: { ...sampleData.vehicle_state, odometer: 1000, car_version: '2026.44.1', tpms_pressure_fl: 2.9, tpms_pressure_fr: 2.9 },
+    vehicle_config: { car_type: 'modely', exterior_color: 'PearlWhite', id: 42 },
+  }
+
+  it('summarizes location, software and tires and keeps every section in details', async () => {
+    const { client } = fleet({
+      [`vehicles/${VIN}`]: json(200, { response: { vin: VIN, state: 'online' } }),
+      [`vehicles/${VIN}/vehicle_data`]: json(200, { response: liveData }),
+    })
+    const result = await getVehicleStatus(client, { vin: VIN }) as Record<string, any>
+
+    expect(result['source']).toBe('live')
+    expect(result['location']).toEqual({
+      latitude: 31.23,
+      longitude: 121.47,
+      heading: 90,
+      shiftState: 'P',
+      updatedAt: new Date(1_764_000_000_000).toISOString(),
+    })
+    expect(result['vehicle']).toMatchObject({ softwareVersion: '2026.44.1', tirePressureBar: { frontLeft: 2.9, frontRight: 2.9 } })
+    expect(result['details']['vehicle_config']).toEqual({ car_type: 'modely', exterior_color: 'PearlWhite' })
+    expect(result['details']['charge_state']).toMatchObject({ battery_range_km: 321.9 })
+    expect(result['notes']).toBeUndefined()
+  })
+
+  it('returns cached data when asked even if the vehicle is online, and names what the report lacks', async () => {
+    const { client, calls } = fleet({
+      [`vehicles/${VIN}`]: json(200, { response: { vin: VIN, state: 'online' } }),
+      [`vehicles/${VIN}/vehicle_data_cached`]: json(200, { response: { charge_state: sampleData.charge_state } }),
+    })
+    const result = await getVehicleStatus(client, { vin: VIN, freshness: 'cached' }) as Record<string, any>
+    expect(result['source']).toBe('cached')
+    expect(result['notes']).toEqual([
+      'The last report does not include location, odometer, vehicle configuration; they are only returned while the vehicle is online.',
+    ])
+    expect(calls).not.toContain(`vehicles/${VIN}/vehicle_data`)
+  })
+
+  it('adds no cache note when the report already has everything', async () => {
+    const { client } = fleet({
+      [`vehicles/${VIN}`]: json(200, { response: { vin: VIN, state: 'asleep' } }),
+      [`vehicles/${VIN}/vehicle_data_cached`]: json(200, { response: liveData }),
+    })
+    const result = await getVehicleStatus(client, { vin: VIN }) as Record<string, any>
+    expect(result['source']).toBe('cached')
+    expect(result['notes']).toBeUndefined()
+  })
+
+  it('never passes display unit settings to the model', async () => {
+    const { client } = fleet({
+      [`vehicles/${VIN}`]: json(200, { response: { vin: VIN, state: 'asleep' } }),
+      [`vehicles/${VIN}/vehicle_data_cached`]: json(200, {
+        response: { ...liveData, gui_settings: { gui_distance_units: 'mi/hr' } },
+      }),
+    })
+    const result = await getVehicleStatus(client, { vin: VIN }) as Record<string, any>
+    expect(JSON.stringify(result)).not.toContain('mi/hr')
+  })
+
+  it('asks the owner to re-authorize when the grant predates the location scope', async () => {
+    const { client } = fleet(
+      {
+        [`vehicles/${VIN}`]: json(200, { response: { vin: VIN, state: 'asleep' } }),
+        [`vehicles/${VIN}/vehicle_data_cached`]: json(200, { response: sampleData }),
+      },
+      validToken({ scopes: ['openid', 'offline_access', 'vehicle_device_data'] }),
+    )
+    const result = await getVehicleStatus(client, { vin: VIN }, { loginUrl: 'https://x/auth/login' }) as Record<string, any>
+    expect(result['notes'][0]).toContain('lacks the vehicle_location permission')
+    expect(result['notes'][0]).toContain('Only if the user asks about location')
+    expect(result['notes'][0]).toContain('https://x/auth/login')
+  })
+
+  it('skips location_data in live reads when the grant lacks the location scope', async () => {
+    let liveUrl: URL | undefined
+    const { client } = fleet(
+      {
+        [`vehicles/${VIN}`]: json(200, { response: { vin: VIN, state: 'online' } }),
+        [`vehicles/${VIN}/vehicle_data`]: (url) => {
+          liveUrl = url
+          return json(200, { response: sampleData })
+        },
+      },
+      validToken({ scopes: ['openid', 'offline_access', 'vehicle_device_data'] }),
+    )
+    expect(await getVehicleStatus(client, { vin: VIN })).toMatchObject({ source: 'live' })
+    expect(liveUrl?.searchParams.get('endpoints')).not.toContain('location_data')
+  })
+})
+
+describe('other read-only tools', () => {
+  it('truncates long release notes and drops image links', async () => {
+    const { client } = fleet({
+      [`vehicles/${VIN}/release_notes`]: json(200, {
+        response: {
+          deployed_version: '2026.44.1',
+          staged_version: null,
+          release_notes: [{ title: 'New', description: 'x'.repeat(700), image_url: 'https://img' }],
+        },
+      }),
+    })
+    const result = await getReleaseNotes(client, { vin: VIN }) as Record<string, any>
+    expect(result['deployedVersion']).toBe('2026.44.1')
+    expect(result['stagedVersion']).toBeUndefined()
+    expect(result['releaseNotes'][0]['description']).toHaveLength(601)
+    expect(result['releaseNotes'][0]['image_url']).toBeUndefined()
+  })
+
+  it('explains that nearby chargers need the vehicle online', async () => {
+    const { client } = fleet({ [`vehicles/${VIN}/nearby_charging_sites`]: json(408) })
+    expect(await findNearbyChargers(client, { vin: VIN })).toMatchObject({ error: 'vehicle_offline' })
+  })
+
+  it('returns account parts independently when one lacks a scope', async () => {
+    const { client } = fleet({
+      'users/me': json(403, { error: 'Unauthorized missing scopes' }),
+      'users/orders': json(200, { response: [{ orderStatus: 'DELIVERED', modelCode: 'my' }] }),
+      vehicles: json(200, { response: [{ vin: VIN, state: 'asleep' }] }),
+      [`vehicles/${VIN}/drivers`]: json(200, { response: [] }),
+    })
+    const result = await getAccountInfo(client) as Record<string, any>
+    expect(result['profile']).toEqual({ error: 'insufficient_scope' })
+    expect(result['orders']).toEqual([{ orderStatus: 'DELIVERED', modelCode: 'my' }])
+    expect(result['drivers']).toEqual([{ vin: VIN, drivers: [] }])
+    expect(result['notes'][0]).toContain('lacks the user_data permission')
   })
 })
