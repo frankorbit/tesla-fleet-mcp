@@ -1,0 +1,35 @@
+# Fly.io 部署配置。换成你自己的 app 名，并同步修改 PUBLIC_BASE_URL。
+app = "frankorbit-tesla-mcp"
+primary_region = "nrt"
+
+[build]
+
+[env]
+  PUBLIC_BASE_URL = "https://frankorbit-tesla-mcp.fly.dev"
+  TESLA_CLIENT_ID = "2c3f5d4a-e40a-4ddc-8351-a81786a6c79a"
+  DATA_DIR = "/data"
+  # Fly 内置 DNS 解析不了特斯拉国区接口域名，改用公共 DNS（见 docker-entrypoint.sh）。
+  DNS_SERVERS = "1.1.1.1 8.8.8.8"
+
+[[mounts]]
+  source = "tesla_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  # 授权 state 存在内存里：保持一台常驻，避免授权途中机器被停掉。
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    timeout = "5s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

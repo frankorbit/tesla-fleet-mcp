@@ -101,7 +101,17 @@ npx @modelcontextprotocol/inspector
 
 Today 的自定义 MCP 只支持公网 HTTPS 地址，所以服务需要部署出去，或者用隧道暴露出去：
 
-- **部署**：任何能运行 Node 的平台都可以，例如 VPS、Fly.io 或 Render。需要设置这些环境变量：
+- **Fly.io（仓库自带 `Dockerfile` 和 `fly.toml`）**：先把 `fly.toml` 里的 app 名和 `PUBLIC_BASE_URL` 换成你自己的，然后执行：
+
+  ```bash
+  fly apps create <app名>
+  fly volumes create tesla_data --region nrt --size 1
+  fly secrets set TESLA_CLIENT_SECRET=... MCP_ACCESS_KEY=... TOKEN_ENCRYPTION_KEY=...
+  fly deploy --ha=false
+  ```
+
+  磁盘只能挂到一台机器上，所以要用 `--ha=false`。部署后在特斯拉开发者后台补上 `https://<app名>.fly.dev` 作为允许的来源，补上 `https://<app名>.fly.dev/auth/callback` 作为重定向 URI。
+- **其他平台**：任何能运行 Node 或 Docker 的平台都可以，例如 VPS 或 Render。需要设置这些环境变量：
   - `PUBLIC_BASE_URL=https://你的域名`
   - `TESLA_CLIENT_ID`
   - `TESLA_CLIENT_SECRET`

@@ -1,0 +1,11 @@
+.git
+node_modules
+dist
+coverage
+data
+keys
+test
+.env*
+*.log
+.DS_Store
+fly.toml
