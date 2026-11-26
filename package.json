@@ -1,0 +1,32 @@
+{
+  "name": "tesla-fleet-mcp",
+  "version": "0.1.0",
+  "description": "Self-hosted, read-only MCP server for your own Tesla vehicles via the official Tesla Fleet API.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20.12"
+  },
+  "main": "dist/index.js",
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "partner": "node scripts/partner.mjs",
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "express": "5.3.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "5.0.6",
+    "@types/node": "24.19.4",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  }
+}
