@@ -18,6 +18,10 @@ export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     fleetApiBaseUrl: 'https://fleet-api.prd.cn.vn.cloud.tesla.cn',
     scopes: DEFAULT_SCOPES,
     inviteCode: undefined,
+    commandProxyUrl: undefined,
+    partnerDomain: undefined,
+    publicKeyFile: undefined,
+    telemetry: undefined,
     tokenEncryptionKey: randomBytes(32),
     ...overrides,
   }

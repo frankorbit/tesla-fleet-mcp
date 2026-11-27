@@ -8,6 +8,10 @@ primary_region = "nrt"
   PUBLIC_BASE_URL = "https://frankorbit-tesla-mcp.fly.dev"
   TESLA_CLIENT_ID = "2c3f5d4a-e40a-4ddc-8351-a81786a6c79a"
   DATA_DIR = "/data"
+  # 合作方域名：生成虚拟钥匙配对链接 https://tesla.com/_ak/<域名>。
+  TESLA_PARTNER_DOMAIN = "frankorbit-tesla-mcp.fly.dev"
+  # 行程记录：车辆通过 Fleet Telemetry 连到这个主机名的 8443 端口（双向 TLS，原样 TCP 转发给应用）。
+  TELEMETRY_HOSTNAME = "frankorbit-tesla-mcp.fly.dev"
   # Fly 内置 DNS 解析不了特斯拉国区接口域名，改用公共 DNS（见 docker-entrypoint.sh）。
   DNS_SERVERS = "1.1.1.1 8.8.8.8"
 
@@ -30,6 +34,17 @@ primary_region = "nrt"
     method = "GET"
     path = "/healthz"
 
+# Fleet Telemetry 接收端口：不经 Fly 的 TLS 终止，车辆证书要在应用里校验。需要独立 IPv4。
+[[services]]
+  internal_port = 8443
+  protocol = "tcp"
+  auto_stop_machines = "off"
+  auto_start_machines = true
+
+  [[services.ports]]
+    port = 8443
+
 [[vm]]
   size = "shared-cpu-1x"
-  memory = "256mb"
+  # Node、签名代理和行程接收服务三个进程常驻，256MB 余量不足。
+  memory = "512mb"

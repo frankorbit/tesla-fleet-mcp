@@ -1,11 +1,14 @@
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import express, { type NextFunction, type Request, type Response } from 'express'
+import { readFileSync } from 'node:fs'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { AppConfig } from './config.js'
 import { createMcpServer } from './mcp.js'
 import { FleetClient } from './tesla/fleet-client.js'
 import { buildAuthorizeUrl, exchangeCode, type Fetch } from './tesla/oauth.js'
 import { TeslaSession } from './tesla/session.js'
+import type { TelemetrySettings } from './telemetry/receiver.js'
+import type { TelemetryStore } from './telemetry/store.js'
 import { MissingSubjectError, type UserStore } from './users/user-store.js'
 
 const STATE_TTL_MS = 10 * 60 * 1000
@@ -90,8 +93,13 @@ class OAuthStates {
   }
 }
 
-export function createApp(input: { config: AppConfig; users: UserStore; fetcher?: Fetch }) {
-  const { config, users } = input
+export function createApp(input: {
+  config: AppConfig
+  users: UserStore
+  fetcher?: Fetch
+  telemetry?: { store: TelemetryStore; settings: TelemetrySettings }
+}) {
+  const { config, users, telemetry } = input
   const fetcher = input.fetcher ?? fetch
   // state 签名密钥由 token 加密密钥派生，不需要额外配置。
   const oauthStates = new OAuthStates(
@@ -100,6 +108,7 @@ export function createApp(input: { config: AppConfig; users: UserStore; fetcher?
   const secureCookie = config.publicBaseUrl.startsWith('https:') ? '; Secure' : ''
   const loginUrl = `${config.publicBaseUrl}/auth/login`
   const mcpUrl = `${config.publicBaseUrl}/mcp`
+  const virtualKeyUrl = config.partnerDomain ? `https://tesla.com/_ak/${config.partnerDomain}` : undefined
   // 每位车主一个 TeslaSession，保证同一车主同一时刻只有一个 refresh 在途。
   const sessions = new Map<string, TeslaSession>()
   const sessionFor = (userId: string) => {
@@ -133,6 +142,15 @@ export function createApp(input: { config: AppConfig; users: UserStore; fetcher?
   app.get('/healthz', (_req, res) => {
     res.json({ ok: true })
   })
+
+  // 特斯拉合作方注册与虚拟钥匙配对都从「合作方域名/.well-known/...」读取应用公钥。
+  // 公钥本身是公开的；私钥只在签名代理里。
+  const publicKey = config.publicKeyFile ? readFileSync(config.publicKeyFile, 'utf8') : undefined
+  if (publicKey) {
+    app.get('/.well-known/appspecific/com.tesla.3p.public-key.pem', (_req, res) => {
+      res.type('application/x-pem-file').send(publicKey)
+    })
+  }
 
   app.get('/auth/login', (_req, res) => {
     const invite = config.inviteCode
@@ -208,7 +226,17 @@ export function createApp(input: { config: AppConfig; users: UserStore; fetcher?
     res.json(await sessionFor(String(res.locals['userId'])).status())
   })
 
+  const clientFor = (userId: string) =>
+    new FleetClient(config.fleetApiBaseUrl, sessionFor(userId), fetcher, config.commandProxyUrl)
+
   const disconnect = async (userId: string) => {
+    if (telemetry) {
+      // 尽力让车辆停止推送；授权已失效等情况不影响删除本地数据。
+      for (const vin of await telemetry.store.vinsOf(userId)) {
+        await clientFor(userId).deleteTelemetryConfig(vin).catch(() => undefined)
+      }
+      await telemetry.store.removeUser(userId)
+    }
     await users.remove(userId)
     sessions.delete(userId)
   }
@@ -241,9 +269,14 @@ export function createApp(input: { config: AppConfig; users: UserStore; fetcher?
   })
 
   app.post('/mcp', requireUser, express.json({ limit: '1mb' }), async (req, res) => {
-    const client = new FleetClient(config.fleetApiBaseUrl, sessionFor(String(res.locals['userId'])), fetcher)
+    const userId = String(res.locals['userId'])
+    const client = clientFor(userId)
     // 无状态：每个请求新建 server 与 transport，请求结束即释放。
-    const server = createMcpServer(client, { loginUrl })
+    const server = createMcpServer(client, {
+      loginUrl,
+      virtualKeyUrl,
+      ...(telemetry ? { trips: { ...telemetry, userId, virtualKeyUrl } } : {}),
+    })
     // 不传 sessionIdGenerator 即无状态模式（等同 SDK 文档里的 `sessionIdGenerator: undefined`）。
     const transport = new StreamableHTTPServerTransport({})
     res.on('close', () => {

@@ -164,7 +164,7 @@ export function projectVehicleStatus(data: TeslaVehicleData) {
         updatedAt: epochMsToIso(state.timestamp),
       })
       : undefined,
-    location: location(data),
+    location: vehicleLocation(data),
   })
 }
 
@@ -184,7 +184,7 @@ function tirePressures(state: Record<string, unknown>) {
 }
 
 /** 位置：新固件在 location_data，旧固件在 drive_state。需要 vehicle_location 权限。 */
-function location(data: TeslaVehicleData) {
+export function vehicleLocation(data: TeslaVehicleData) {
   const source = { ...data.drive_state, ...data.location_data }
   const latitude = num(source['latitude']) ?? num(source['native_latitude'])
   const longitude = num(source['longitude']) ?? num(source['native_longitude'])
@@ -213,12 +213,15 @@ async function readCached(client: FleetClient, vin: string): Promise<TeslaVehicl
   }
 }
 
-/** 调用间隙车辆睡着（408）时返回 null。从不唤醒车辆。 */
+/**
+ * 读实时数据；车辆在调用间隙睡着时返回 null，由调用方回退到缓存。从不唤醒车辆。
+ * 睡着有两种表现：特斯拉返回 408，或者请求一直挂着直到我们的超时（TimeoutError）。
+ */
 async function readLive(client: FleetClient, vin: string, includeLocation: boolean): Promise<TeslaVehicleData | null> {
   try {
     return await client.getLiveVehicleData(vin, { includeLocation })
   } catch (error) {
-    if (isStatus(error, 408)) return null
+    if (isStatus(error, 408) || (error instanceof Error && error.name === 'TimeoutError')) return null
     throw error
   }
 }
@@ -226,7 +229,7 @@ async function readLive(client: FleetClient, vin: string, includeLocation: boole
 type VinResolution = { ok: true; vin: string } | { ok: false; result: Record<string, unknown> }
 
 /** 未指定车辆：只有一辆就用它；多辆则把列表交回模型去问用户。 */
-async function resolveVin(client: FleetClient, vin: string | undefined): Promise<VinResolution> {
+export async function resolveVin(client: FleetClient, vin: string | undefined): Promise<VinResolution> {
   if (vin) return { ok: true, vin }
   const vehicles = await client.listVehicles()
   const withVin = vehicles.filter(

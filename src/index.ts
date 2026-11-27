@@ -2,6 +2,8 @@ import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { ConfigError, loadConfig } from './config.js'
 import { createApp } from './server.js'
+import { TelemetryReceiver } from './telemetry/receiver.js'
+import { TelemetryStore } from './telemetry/store.js'
 import { UserStore } from './users/user-store.js'
 
 // 本地开发读 .env.local；部署环境直接用平台注入的环境变量。
@@ -30,11 +32,32 @@ if (!config.inviteCode && !/^http:\/\/(localhost|127\.0\.0\.1)[:/]/u.test(`${con
 }
 
 const users = new UserStore(config.dataDir, config.tokenEncryptionKey)
-const app = createApp({ config, users })
+
+// 行程记录要靠签名代理下发推送配置，没有代理就不启动接收服务。
+let telemetry: Parameters<typeof createApp>[0]['telemetry']
+if (config.telemetry && config.commandProxyUrl) {
+  const store = new TelemetryStore(config.dataDir, config.tokenEncryptionKey)
+  const receiver = new TelemetryReceiver({ ...config.telemetry, store })
+  await receiver.start()
+  // 部署或迁移时 Fly 发 SIGTERM/SIGINT：先保存进行中的行程状态再退出。
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+    process.once(signal, () => {
+      void receiver.stop().finally(() => process.exit(0))
+    })
+  }
+  telemetry = {
+    store,
+    settings: TelemetryReceiver.settings(config.telemetry.tlsDir, config.telemetry.hostname, config.telemetry.port),
+  }
+}
+
+const app = createApp({ config, users, ...(telemetry ? { telemetry } : {}) })
 
 app.listen(config.port, config.host, () => {
   console.log(`tesla-fleet-mcp listening on ${config.publicBaseUrl}`)
   console.log(`  Connect Tesla: ${config.publicBaseUrl}/auth/login`)
   console.log(`  MCP endpoint:  ${config.publicBaseUrl}/mcp`)
   console.log(`  Sign-up:       ${config.inviteCode ? 'invite code required' : 'open to any Tesla owner'}`)
+  console.log(`  Commands:      ${config.commandProxyUrl ? 'enabled' : 'disabled'}`)
+  console.log(`  Trips:         ${telemetry ? `receiving on ${telemetry.settings.hostname}:${telemetry.settings.port}` : 'disabled'}`)
 })

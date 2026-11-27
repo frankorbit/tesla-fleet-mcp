@@ -12,14 +12,14 @@ function requestOf(fetcher: FetchMock) {
 }
 
 describe('buildAuthorizeUrl', () => {
-  it('requests every read-only scope, and no command scope, on the CN authorize endpoint', () => {
+  it('requests every vehicle scope on the CN authorize endpoint', () => {
     const url = new URL(buildAuthorizeUrl(config, 'state-1'))
     expect(`${url.origin}${url.pathname}`).toBe('https://auth.tesla.cn/oauth2/v3/authorize')
     expect(Object.fromEntries(url.searchParams)).toEqual({
       response_type: 'code',
       client_id: 'client-id',
       redirect_uri: 'http://localhost:3000/auth/callback',
-      scope: 'openid offline_access user_data vehicle_device_data vehicle_location',
+      scope: 'openid offline_access user_data vehicle_device_data vehicle_location vehicle_cmds vehicle_charging_cmds',
       state: 'state-1',
       prompt_missing_scopes: 'true',
     })

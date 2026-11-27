@@ -10,10 +10,18 @@ export const CN_DEFAULTS = {
 } as const
 
 /**
- * 只读的全部数据权限：车辆数据、车辆位置、账号资料。不含任何控车权限。
+ * 全部车辆权限：数据、位置、账号资料、车辆指令、充电指令。不含能源产品。
  * openid + offline_access 缺一个就拿不到 refresh token。
  */
-export const DEFAULT_SCOPES = ['openid', 'offline_access', 'user_data', 'vehicle_device_data', 'vehicle_location'] as const
+export const DEFAULT_SCOPES = [
+  'openid',
+  'offline_access',
+  'user_data',
+  'vehicle_device_data',
+  'vehicle_location',
+  'vehicle_cmds',
+  'vehicle_charging_cmds',
+] as const
 
 /** 拿 refresh token 必需的两项，TESLA_SCOPES 自定义时也必须包含。 */
 const REQUIRED_SCOPES = ['openid', 'offline_access']
@@ -33,6 +41,14 @@ export interface AppConfig {
   tokenUrl: string
   fleetApiBaseUrl: string
   scopes: readonly string[]
+  /** 本机特斯拉签名代理地址；未配置时不注册任何控车工具。 */
+  commandProxyUrl: string | undefined
+  /** 合作方注册的域名，用于生成虚拟钥匙配对链接 https://tesla.com/_ak/<domain>。 */
+  partnerDomain: string | undefined
+  /** 应用公钥（PEM）文件；配置后在 /.well-known/appspecific/com.tesla.3p.public-key.pem 发布。 */
+  publicKeyFile: string | undefined
+  /** 行程记录（Fleet Telemetry）：车辆连接的主机名、端口与 TLS 目录；未配置时不启用。 */
+  telemetry: { hostname: string; port: number; tlsDir: string; binary: string } | undefined
   /** 设置后，车主必须输入邀请码才能发起授权；不设则任何特斯拉车主都能自助接入。 */
   inviteCode: string | undefined
   /** AES-256-GCM 密钥，用于加密落盘的特斯拉 token。 */
@@ -95,6 +111,19 @@ function isLocalHost(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1'
 }
 
+/** TELEMETRY_HOSTNAME 与 TELEMETRY_TLS_DIR（entrypoint 生成证书后设置）都有时才启用行程记录。 */
+function parseTelemetry(env: Env): AppConfig['telemetry'] {
+  const hostname = readEnv(env, 'TELEMETRY_HOSTNAME')
+  const tlsDir = readEnv(env, 'TELEMETRY_TLS_DIR')
+  if (!hostname || !tlsDir) return undefined
+  return {
+    hostname,
+    port: parsePort(readEnv(env, 'TELEMETRY_PORT') ?? '8443'),
+    tlsDir,
+    binary: readEnv(env, 'TELEMETRY_BINARY') ?? '/usr/local/bin/fleet-telemetry',
+  }
+}
+
 /** TESLA_SCOPES 用空格或逗号分隔；开发者应用没开的权限可以从这里去掉，不用改代码。 */
 function parseScopes(raw: string | undefined): readonly string[] {
   if (!raw) return DEFAULT_SCOPES
@@ -131,6 +160,7 @@ export function loadConfig(env: Env = process.env, readKeychain: KeychainReader 
       `TESLA_CLIENT_SECRET is not set and no macOS Keychain item "${keychainService}" was found.`,
     )
   }
+  const commandProxyUrl = readEnv(env, 'TESLA_COMMAND_PROXY_URL')
   const inviteCode = readEnv(env, 'INVITE_CODE')
   if (inviteCode !== undefined && inviteCode.length < MIN_INVITE_CODE_LENGTH) {
     throw new ConfigError(`INVITE_CODE must be at least ${MIN_INVITE_CODE_LENGTH} characters.`)
@@ -153,6 +183,10 @@ export function loadConfig(env: Env = process.env, readKeychain: KeychainReader 
       .replace(/\/+$/u, ''),
     scopes: parseScopes(readEnv(env, 'TESLA_SCOPES')),
     inviteCode,
+    commandProxyUrl: commandProxyUrl ? parseHttpsUrl('TESLA_COMMAND_PROXY_URL', commandProxyUrl) : undefined,
+    partnerDomain: readEnv(env, 'TESLA_PARTNER_DOMAIN'),
+    publicKeyFile: readEnv(env, 'TESLA_PUBLIC_KEY_FILE'),
+    telemetry: parseTelemetry(env),
     tokenEncryptionKey: parseEncryptionKey(
       requireEnv(env, 'TOKEN_ENCRYPTION_KEY', 'Run `npm run setup` to generate one.'),
     ),

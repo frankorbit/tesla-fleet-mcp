@@ -151,6 +151,17 @@ describe('getVehicleStatus', () => {
     expect(await getVehicleStatus(client, { vin: VIN, })).toMatchObject({ source: 'cached' })
   })
 
+  it('falls back to cached data when the live read times out as the vehicle falls asleep', async () => {
+    const { client } = fleet({
+      [`vehicles/${VIN}`]: json(200, { response: { vin: VIN, state: 'online' } }),
+      [`vehicles/${VIN}/vehicle_data`]: () => {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      },
+      [`vehicles/${VIN}/vehicle_data_cached`]: json(200, { response: sampleData }),
+    })
+    expect(await getVehicleStatus(client, { vin: VIN })).toMatchObject({ source: 'cached' })
+  })
+
   it('does not read live data for a sleeping vehicle even when asked', async () => {
     const { client, calls } = fleet({
       [`vehicles/${VIN}`]: json(200, { response: { vin: VIN, state: 'asleep' } }),

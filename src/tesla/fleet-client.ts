@@ -18,13 +18,28 @@ const ALL_DATA_ENDPOINTS = [
 const joinEndpoints = (includeLocation: boolean) =>
   ALL_DATA_ENDPOINTS.filter((endpoint) => includeLocation || endpoint !== 'location_data').join(';')
 
-/** Fleet API 非 2xx。不带上游原文：错误体可能含车辆标识。 */
+/**
+ * Fleet API 非 2xx。默认不带上游原文：错误体可能含车辆标识。
+ * reason 只来自本机签名代理的错误码/说明（例如虚拟钥匙未配对），截断后才保留。
+ */
 export class TeslaApiError extends Error {
-  constructor(readonly status: number) {
+  constructor(
+    readonly status: number,
+    readonly reason?: string,
+  ) {
     super(`Tesla Fleet API request failed (${status})`)
     this.name = 'TeslaApiError'
   }
 }
+
+/** 控车指令的结果：车辆接受但执行失败时 result=false，reason 说明原因。 */
+export interface CommandResult {
+  result: boolean
+  reason?: string
+}
+
+const COMMAND_TIMEOUT_MS = 30_000
+const MAX_REASON_CHARS = 200
 
 export type TeslaVehicleState = 'online' | 'asleep' | 'offline' | (string & {})
 
@@ -94,7 +109,49 @@ export class FleetClient {
     private readonly baseUrl: string,
     private readonly session: TeslaSession,
     private readonly fetcher: Fetch = fetch,
+    /** 本机签名代理；为空时不能发控车指令。 */
+    private readonly commandProxyUrl?: string,
   ) {}
+
+  get canSendCommands(): boolean {
+    return Boolean(this.commandProxyUrl)
+  }
+
+  /** 唤醒车辆（不需要签名）。每辆车每天配额有限，只在用户要求操作时调用。 */
+  async wakeUp(vin: string): Promise<TeslaVehicleSummary> {
+    const url = new URL(`api/1/vehicles/${encodeURIComponent(vin)}/wake_up`, `${this.baseUrl}/`)
+    const res = await this.authorized((token) => this.send(url, token, { method: 'POST' }))
+    if (!res.ok) throw new TeslaApiError(res.status)
+    return ((await res.json()) as Envelope<TeslaVehicleSummary>).response ?? {}
+  }
+
+  /** 经签名代理发送控车指令；代理负责 Vehicle Command Protocol 签名，未签名的 REST 指令由它原样转发。 */
+  async sendCommand(vin: string, command: string, body: Record<string, unknown> = {}): Promise<CommandResult> {
+    if (!this.commandProxyUrl) throw new Error('Vehicle commands are not configured on this server.')
+    const url = new URL(
+      `api/1/vehicles/${encodeURIComponent(vin)}/command/${encodeURIComponent(command)}`,
+      `${this.commandProxyUrl}/`,
+    )
+    const res = await this.authorized((token) =>
+      this.send(url, token, {
+        method: 'POST',
+        body: JSON.stringify(body),
+        timeoutMs: COMMAND_TIMEOUT_MS,
+      })
+    )
+    const payload = (await res.json().catch(() => ({}))) as {
+      response?: { result?: unknown; reason?: unknown } | null
+      error?: unknown
+    }
+    if (!res.ok) {
+      const reason = typeof payload.error === 'string' ? payload.error.slice(0, MAX_REASON_CHARS) : undefined
+      throw new TeslaApiError(res.status, reason)
+    }
+    const reason = typeof payload.response?.reason === 'string' && payload.response.reason
+      ? payload.response.reason.slice(0, MAX_REASON_CHARS)
+      : undefined
+    return { result: payload.response?.result === true, ...(reason ? { reason } : {}) }
+  }
 
   async listVehicles(): Promise<TeslaVehicleSummary[]> {
     const body = await this.get<Envelope<TeslaVehicleSummary[]>>('vehicles')
@@ -162,6 +219,45 @@ export class FleetClient {
     return Array.isArray(body.response) ? body.response : []
   }
 
+  /** 虚拟钥匙是否已配对：fleet_status 返回的 key_paired_vins 里有这个 VIN。 */
+  async isKeyPaired(vin: string): Promise<boolean> {
+    const body = await this.request<Envelope<{ key_paired_vins?: string[] }>>(
+      'POST',
+      new URL('api/1/vehicles/fleet_status', `${this.baseUrl}/`),
+      { vins: [vin] },
+    )
+    return body.response?.key_paired_vins?.includes(vin) ?? false
+  }
+
+  /** 经签名代理下发 Fleet Telemetry 推送配置（代理负责把配置签成 JWS）。 */
+  async configureTelemetry(vin: string, config: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.commandProxyUrl) throw new Error('Vehicle commands are not configured on this server.')
+    const body = await this.request<Envelope<Record<string, unknown>>>(
+      'POST',
+      new URL('api/1/vehicles/fleet_telemetry_config', `${this.commandProxyUrl}/`),
+      { vins: [vin], config },
+    )
+    return body.response ?? {}
+  }
+
+  async getTelemetryConfig(vin: string): Promise<Record<string, unknown>> {
+    return (await this.get<Envelope<Record<string, unknown>>>(
+      `vehicles/${encodeURIComponent(vin)}/fleet_telemetry_config`,
+    )).response ?? {}
+  }
+
+  async getTelemetryErrors(vin: string): Promise<Array<Record<string, unknown>>> {
+    const body = await this.get<Envelope<{ fleet_telemetry_errors?: Array<Record<string, unknown>> }>>(
+      `vehicles/${encodeURIComponent(vin)}/fleet_telemetry_errors`,
+    )
+    return body.response?.fleet_telemetry_errors ?? []
+  }
+
+  /** 停止车辆推送（车主断开时调用）。 */
+  async deleteTelemetryConfig(vin: string): Promise<void> {
+    await this.request('DELETE', new URL(`api/1/vehicles/${encodeURIComponent(vin)}/fleet_telemetry_config`, `${this.baseUrl}/`))
+  }
+
   /** 当前授权实际拿到的权限，用来提示车主补授权。 */
   async grantedScopes(): Promise<string[]> {
     return (await this.session.status()).scopes ?? []
@@ -171,18 +267,40 @@ export class FleetClient {
     const url = new URL(`api/1/${path}`, `${this.baseUrl}/`)
     for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value)
 
-    let res = await this.send(url, await this.session.getAccessToken())
-    if (res.status === 401) {
-      res = await this.send(url, await this.session.getAccessToken({ forceRefresh: true }))
-    }
+    const res = await this.authorized((token) => this.send(url, token))
     if (!res.ok) throw new TeslaApiError(res.status)
     return (await res.json()) as T
   }
 
-  private send(url: URL, accessToken: string): Promise<Response> {
+  private async request<T>(method: 'POST' | 'DELETE', url: URL, payload?: unknown): Promise<T> {
+    const res = await this.authorized((token) =>
+      this.send(url, token, { method, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) })
+    )
+    if (!res.ok) throw new TeslaApiError(res.status)
+    return (await res.json().catch(() => ({}))) as T
+  }
+
+  /** access token 过期（401）时强制刷新一次再重试。 */
+  private async authorized(request: (accessToken: string) => Promise<Response>): Promise<Response> {
+    const res = await request(await this.session.getAccessToken())
+    if (res.status !== 401) return res
+    return request(await this.session.getAccessToken({ forceRefresh: true }))
+  }
+
+  private send(
+    url: URL,
+    accessToken: string,
+    options: { method?: 'GET' | 'POST' | 'DELETE'; body?: string; timeoutMs?: number } = {},
+  ): Promise<Response> {
     return this.fetcher(url, {
-      headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      method: options.method ?? 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+        ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      },
+      ...(options.body === undefined ? {} : { body: options.body }),
+      signal: AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS),
     })
   }
 }

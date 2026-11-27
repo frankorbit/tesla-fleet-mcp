@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, writeFile } from 'node:fs/promises'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -231,4 +231,67 @@ describe('HTTP server', () => {
     expect(text).toContain('auth_required')
     expect(text).toContain('http://localhost:3000/auth/login')
   })
+
+  it('adds wake and control tools only when the signing proxy is configured, and explains virtual key errors', async () => {
+    const tesla = fakeTesla()
+    const fetcher = vi.fn<Fetch>(async (input, init) => {
+      const url = String(input)
+      if (url.startsWith('https://127.0.0.1:4443/')) {
+        return json(403, { response: null, error: 'vehicle rejected request: your public key has not been paired with the vehicle' })
+      }
+      if (url.endsWith(`/vehicles/LRW3E7FA0NC000001`)) return json(200, { response: { vin: 'LRW3E7FA0NC000001', state: 'online' } })
+      return tesla(input, init)
+    })
+    const { base } = await start({ commandProxyUrl: 'https://127.0.0.1:4443', partnerDomain: 'example.github.io' }, fetcher)
+    const { key } = await signIn(base, 'code-a')
+
+    const list = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })
+    const listText = await list.text()
+    for (const name of ['wake_vehicle', 'vehicle_access', 'vehicle_climate', 'vehicle_charging', 'vehicle_security']) {
+      expect(listText).toContain(`"${name}"`)
+    }
+    expect(listText).toContain('"destructiveHint":true')
+
+    const res = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'vehicle_alert', arguments: { vin: 'LRW3E7FA0NC000001', action: 'honk' } },
+      }),
+    })
+    const text = await res.text()
+    expect(text).toContain('virtual_key_required')
+    expect(text).toContain('https://tesla.com/_ak/example.github.io')
+  })
+
+  it('registers no control tools without a signing proxy', async () => {
+    const { base } = await start()
+    const { key } = await signIn(base, 'code-a')
+    const res = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })
+    const text = await res.text()
+    expect(text).not.toContain('"wake_vehicle"')
+    expect(text).not.toContain('"vehicle_access"')
+  })
+
+  it('publishes the app public key under .well-known when configured', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'tesla-key-'))
+    const file = path.join(dir, 'public-key.pem')
+    await writeFile(file, '-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----\n')
+    const { base } = await start({ publicKeyFile: file })
+    const res = await fetch(`${base}/.well-known/appspecific/com.tesla.3p.public-key.pem`)
+    expect(res.status).toBe(200)
+    expect(await res.text()).toContain('BEGIN PUBLIC KEY')
+  })
 })
+
