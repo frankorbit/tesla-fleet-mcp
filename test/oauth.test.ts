@@ -85,4 +85,28 @@ describe('refreshToken', () => {
     const fetcher = vi.fn(async () => json(401, { error: 'login_required' }))
     await expect(refreshToken(config, validToken(), fetcher)).rejects.toMatchObject({ code: 'login_required' })
   })
+
+  it('retries once when the token request fails at the network level', async () => {
+    let calls = 0
+    const fetcher = vi.fn(async () => {
+      calls += 1
+      if (calls === 1) throw new TypeError('fetch failed')
+      return json(200, { access_token: 'access-2', refresh_token: 'refresh-2', expires_in: 3600 })
+    })
+    expect(await refreshToken(config, validToken(), fetcher, 0)).toMatchObject({ accessToken: 'access-2' })
+    expect(calls).toBe(2)
+  })
+
+  it('does not retry HTTP errors or a second network failure', async () => {
+    const rejected = vi.fn(async () => json(503))
+    await expect(refreshToken(config, validToken(), rejected)).rejects.toMatchObject({ code: 'token_exchange_failed' })
+    expect(rejected).toHaveBeenCalledTimes(1)
+
+    const offline = vi.fn(async () => {
+      throw new TypeError('fetch failed')
+    })
+    await expect(refreshToken(config, validToken(), offline)).rejects.toBeInstanceOf(TypeError)
+    expect(offline).toHaveBeenCalledTimes(2)
+  })
 })
+

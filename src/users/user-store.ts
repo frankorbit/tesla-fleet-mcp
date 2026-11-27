@@ -60,16 +60,31 @@ export class UserStore {
   }
 
   /**
-   * 保存授权并签发新的个人 Key（只在返回值里出现这一次）。
-   * 同一车主再次授权会换新 Key，旧 Key 立即失效。
+   * 保存授权。新车主签发个人 Key（只在返回值里出现这一次）；
+   * 老车主重新授权默认沿用原 Key（返回值里没有 key），客户端里存的 Key 不用改。
+   * 只有 rotateKey=true（车主主动要求，比如 Key 丢了）才换新 Key，旧 Key 立即失效。
    */
-  connect(token: StoredToken, now = new Date()): Promise<{ userId: string; key: string }> {
+  connect(
+    token: StoredToken,
+    options: { rotateKey?: boolean; now?: Date } = {},
+  ): Promise<{ userId: string; key?: string }> {
+    const now = options.now ?? new Date()
     return this.serialize(async () => {
       if (!token.subject) throw new MissingSubjectError()
       const userId = userIdForSubject(token.subject)
-      const key = `${KEY_PREFIX}${randomBytes(32).toString('base64url')}`
       // 读不出来（例如换了 TOKEN_ENCRYPTION_KEY）按新车主处理，让车主能重新授权。
       const existing = await this.readRecordOrNull(userId)
+      const current = await this.loadIndex()
+      if (existing && !options.rotateKey && current.get(existing.keyHash) === userId) {
+        await this.writeRecord({
+          ...existing,
+          token,
+          generation: existing.generation + 1,
+          updatedAt: now.toISOString(),
+        })
+        return { userId }
+      }
+      const key = `${KEY_PREFIX}${randomBytes(32).toString('base64url')}`
       // 在副本上改，写盘成功后再替换内存索引，失败时内存与磁盘保持一致。
       const index = new Map(await this.loadIndex())
       for (const [hash, owner] of index) {

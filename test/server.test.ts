@@ -123,18 +123,28 @@ describe('HTTP server', () => {
     expect((await callTool(base, b.key, 'list_vehicles')).text).not.toContain('owner-a')
   })
 
-  it('invalidates the old key when the same owner signs in again', async () => {
+  it('keeps the old key working when the same owner signs in again', async () => {
     const { base } = await start()
     const first = await signIn(base, 'code-a')
-    const second = await signIn(base, 'code-a')
+    const again = await signIn(base, 'code-a')
+    expect(again.key).toBe('')
+    expect(again.html).toContain('原来的个人 Key 继续有效')
+    expect((await callTool(base, first.key, 'list_vehicles')).status).toBe(200)
+  })
+
+  it('issues a new key and revokes the old one when the owner asks to rotate', async () => {
+    const { base } = await start()
+    const first = await signIn(base, 'code-a')
+    const rotated = await signIn(base, 'code-a', { rotate: '1' })
+    expect(rotated.key).not.toBe('')
     expect((await callTool(base, first.key, 'list_vehicles')).status).toBe(401)
-    expect((await callTool(base, second.key, 'list_vehicles')).status).toBe(200)
+    expect((await callTool(base, rotated.key, 'list_vehicles')).status).toBe(200)
   })
 
   it('binds the state to an HttpOnly cookie scoped to the callback', async () => {
     const { base } = await start()
     const { setCookie } = await beginLogin(base)
-    expect(setCookie).toMatch(/^tfm_oauth_state=[\w-]+\.\d+\.[\w-]+; Path=\/auth\/callback; Max-Age=600; HttpOnly; SameSite=Lax$/u)
+    expect(setCookie).toMatch(/^tfm_oauth_state=[\w-]+\.\d+\.[01]\.[\w-]+; Path=\/auth\/callback; Max-Age=600; HttpOnly; SameSite=Lax$/u)
   })
 
   it('accepts each state once and rejects forged, cross-browser or replayed callbacks', async () => {

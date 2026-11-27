@@ -19,7 +19,7 @@ describe('UserStore', () => {
 
     expect(key).toMatch(/^tfm_[\w-]{43}$/u)
     expect(userId).toBe(userIdForSubject('owner-a'))
-    expect(await store.findUserIdByKey(key)).toBe(userId)
+    expect(await store.findUserIdByKey(String(key))).toBe(userId)
     expect(await store.tokenStore(userId).load()).toMatchObject({ accessToken: 'access-1', subject: 'owner-a' })
 
     const record = await readFile(path.join(dir, 'users', `${userId}.enc`), 'utf8')
@@ -28,7 +28,7 @@ describe('UserStore', () => {
     expect((await stat(path.join(dir, 'users', `${userId}.enc`))).mode & 0o777).toBe(0o600)
     const index = await readFile(path.join(dir, 'keys.json'), 'utf8')
     expect(index).not.toContain(key)
-    expect(index).toContain(hashKey(key))
+    expect(index).toContain(hashKey(String(key)))
   })
 
   it('keeps owners apart and survives a restart', async () => {
@@ -40,18 +40,30 @@ describe('UserStore', () => {
 
     const reopened = new UserStore(dir, encryptionKey)
     expect(await reopened.count()).toBe(2)
-    expect(await reopened.findUserIdByKey(a.key)).toBe(a.userId)
+    expect(await reopened.findUserIdByKey(String(a.key))).toBe(a.userId)
     expect((await reopened.tokenStore(b.userId).load())?.accessToken).toBe('access-b')
   })
 
-  it('rotates the key when the same owner signs in again', async () => {
+  it('keeps the key when the same owner signs in again, and updates the token', async () => {
     const store = new UserStore(await tempDir(), randomBytes(32))
     const first = await store.connect(validToken({ subject: 'owner-a' }))
     const second = await store.connect(validToken({ subject: 'owner-a', accessToken: 'access-2' }))
 
+    expect(second).toEqual({ userId: first.userId })
+    expect(await store.findUserIdByKey(String(first.key))).toBe(first.userId)
+    expect((await store.tokenStore(first.userId).load())?.accessToken).toBe('access-2')
+    expect(await store.count()).toBe(1)
+  })
+
+  it('rotates the key only when asked', async () => {
+    const store = new UserStore(await tempDir(), randomBytes(32))
+    const first = await store.connect(validToken({ subject: 'owner-a' }))
+    const second = await store.connect(validToken({ subject: 'owner-a' }), { rotateKey: true })
+
     expect(second.userId).toBe(first.userId)
-    expect(await store.findUserIdByKey(first.key)).toBeNull()
-    expect(await store.findUserIdByKey(second.key)).toBe(first.userId)
+    expect(second.key).toBeDefined()
+    expect(await store.findUserIdByKey(String(first.key))).toBeNull()
+    expect(await store.findUserIdByKey(String(second.key))).toBe(first.userId)
     expect(await store.count()).toBe(1)
   })
 
@@ -63,11 +75,11 @@ describe('UserStore', () => {
     const session = store.tokenStore(userId)
     await session.load()
     await session.clear()
-    expect(await store.findUserIdByKey(key)).toBe(userId)
+    expect(await store.findUserIdByKey(String(key))).toBe(userId)
     expect(await store.tokenStore(userId).load()).toBeNull()
 
     await store.remove(userId)
-    expect(await store.findUserIdByKey(key)).toBeNull()
+    expect(await store.findUserIdByKey(String(key))).toBeNull()
     expect(await readdir(path.join(dir, 'users'))).toEqual([])
     // 删除后迟到的 token 刷新不能把记录写回来。
     await store.tokenStore(userId).save(validToken({ subject: 'owner-a' }))
@@ -102,7 +114,7 @@ describe('UserStore', () => {
     const fresh = await rotated.connect(validToken({ subject: 'owner-a', accessToken: 'access-new' }))
 
     expect(fresh.userId).toBe(old.userId)
-    expect(await rotated.findUserIdByKey(old.key)).toBeNull()
+    expect(await rotated.findUserIdByKey(String(old.key))).toBeNull()
     expect((await rotated.tokenStore(fresh.userId).load())?.accessToken).toBe('access-new')
   })
 
@@ -133,7 +145,7 @@ describe('UserStore', () => {
     const results = await Promise.all(
       ['a', 'b', 'c', 'd'].map((name) => store.connect(validToken({ subject: `owner-${name}` }))),
     )
-    for (const { userId, key } of results) expect(await store.findUserIdByKey(key)).toBe(userId)
+    for (const { userId, key } of results) expect(await store.findUserIdByKey(String(key))).toBe(userId)
     expect(await store.count()).toBe(4)
   })
 })

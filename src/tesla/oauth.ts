@@ -12,7 +12,13 @@ import type { StoredToken } from './token-store.js'
 
 export type Fetch = typeof fetch
 
-const TOKEN_TIMEOUT_MS = 15_000
+/**
+ * 从境外访问 auth.tesla.cn 实测单次 10~13 秒（建连约 4 秒，服务端响应约 9 秒），偶发断连。
+ * 单次给 30 秒，网络层失败（断连、超时）再重试一次；HTTP 错误不重试。
+ * 重试 refresh 是安全的：被轮换掉的旧 refresh token 在 24 小时内仍然有效。
+ */
+const TOKEN_TIMEOUT_MS = 30_000
+const TOKEN_ATTEMPTS = 2
 /** 提前刷新的余量，避免 token 在请求途中过期。 */
 export const REFRESH_SKEW_MS = 5 * 60 * 1000
 
@@ -57,17 +63,34 @@ function decodeJwtSubject(token: string | undefined): string | undefined {
   }
 }
 
+/** fetch 网络层失败是 TypeError，超时是 TimeoutError；这两类才值得重试。 */
+function isNetworkFailure(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'TypeError' || error.name === 'TimeoutError')
+}
+
+async function sendWithRetry(send: () => Promise<Response>): Promise<Response> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await send()
+    } catch (error) {
+      if (attempt >= TOKEN_ATTEMPTS || !isNetworkFailure(error)) throw error
+    }
+  }
+}
+
 async function postToken(
   config: AppConfig,
   fetcher: Fetch,
   body: URLSearchParams,
 ): Promise<z.infer<typeof tokenResponseSchema>> {
-  const res = await fetcher(config.tokenUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-    body,
-    signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
-  })
+  const res = await sendWithRetry(() =>
+    fetcher(config.tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body,
+      signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
+    })
+  )
   const payload = (await res.json().catch(() => ({}))) as { error?: unknown }
   if (!res.ok) {
     // 上游错误体可能带敏感信息，这里只保留错误码。

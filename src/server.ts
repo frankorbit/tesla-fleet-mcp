@@ -62,30 +62,33 @@ class OAuthStates {
 
   constructor(private readonly secret: Buffer) {}
 
-  issue(now = Date.now()): { state: string; cookie: string } {
+  /** rotateKey 随签名一起放进 Cookie：车主在登录页勾选「生成新 Key」，回调时才换 Key。 */
+  issue(options: { rotateKey?: boolean } = {}, now = Date.now()): { state: string; cookie: string } {
     const state = randomBytes(24).toString('base64url')
     const expiresAt = now + STATE_TTL_MS
-    return { state, cookie: `${state}.${expiresAt}.${this.sign(`${state}.${expiresAt}`)}` }
+    const flag = options.rotateKey ? '1' : '0'
+    return { state, cookie: `${state}.${expiresAt}.${flag}.${this.sign(`${state}.${expiresAt}.${flag}`)}` }
   }
 
-  consume(state: string, cookie: string | undefined, now = Date.now()): boolean {
-    const [cookieState, expiresRaw, signature, ...extra] = (cookie ?? '').split('.')
-    if (!cookieState || !expiresRaw || !signature || extra.length > 0) return false
+  /** 校验通过返回发起授权时的选项，否则返回 null。 */
+  consume(state: string, cookie: string | undefined, now = Date.now()): { rotateKey: boolean } | null {
+    const [cookieState, expiresRaw, flag, signature, ...extra] = (cookie ?? '').split('.')
+    if (!cookieState || !expiresRaw || !flag || !signature || extra.length > 0) return null
     const expiresAt = Number(expiresRaw)
-    if (!safeEqual(signature, this.sign(`${cookieState}.${expiresRaw}`))) return false
-    if (!Number.isFinite(expiresAt) || expiresAt <= now || !safeEqual(cookieState, state)) return false
+    if (!safeEqual(signature, this.sign(`${cookieState}.${expiresRaw}.${flag}`))) return null
+    if (!Number.isFinite(expiresAt) || expiresAt <= now || !safeEqual(cookieState, state)) return null
 
     for (const [used, until] of this.consumed) {
       if (until <= now) this.consumed.delete(used)
     }
-    if (this.consumed.has(state)) return false
+    if (this.consumed.has(state)) return null
     while (this.consumed.size >= MAX_CONSUMED_STATES) {
       const oldest = this.consumed.keys().next().value
       if (oldest === undefined) break
       this.consumed.delete(oldest)
     }
     this.consumed.set(state, expiresAt)
-    return true
+    return { rotateKey: flag === '1' }
   }
 
   private sign(value: string): string {
@@ -160,8 +163,10 @@ export function createApp(input: {
       '连接特斯拉',
       `<h1>连接特斯拉</h1>
 <p>用特斯拉账号授权后，你会拿到一个<strong>个人 Key</strong>，用来在 Today 等 AI 助手里查询你的车辆状态。</p>
-<p class="muted">只读：只能查看电量、续航、空调、车锁和车门车窗，不能控制车辆，也不会唤醒车辆。</p>
-<form method="post" action="/auth/login">${invite}<button type="submit">去特斯拉授权</button></form>
+<p class="muted">已经连接过的车主重新授权时，原来的个人 Key 继续有效，Today 等客户端里不用改。</p>
+<form method="post" action="/auth/login">${invite}
+<label class="muted"><input type="checkbox" name="rotate" value="1" style="width:auto"> 生成新的个人 Key（旧 Key 立即失效，只在 Key 丢失或泄露时勾选）</label>
+<button type="submit">去特斯拉授权</button></form>
 <p class="muted">不想用了？<a href="/auth/disconnect">断开连接</a></p>`,
     ))
   })
@@ -174,7 +179,7 @@ export function createApp(input: {
         return
       }
     }
-    const { state, cookie } = oauthStates.issue()
+    const { state, cookie } = oauthStates.issue({ rotateKey: req.body?.rotate === '1' })
     // 特斯拉回调是顶层 GET 跳转，SameSite=Lax 的 Cookie 会随之带上。
     res.set(
       'Set-Cookie',
@@ -189,7 +194,8 @@ export function createApp(input: {
     const error = typeof req.query['error'] === 'string' ? req.query['error'] : ''
     const stateCookie = readCookie(req, STATE_COOKIE)
     res.set('Set-Cookie', `${STATE_COOKIE}=; Path=/auth/callback; Max-Age=0; HttpOnly; SameSite=Lax${secureCookie}`)
-    if (!state || !oauthStates.consume(state, stateCookie)) {
+    const flow = state ? oauthStates.consume(state, stateCookie) : null
+    if (!flow) {
       res.status(400).type('html').send(page('授权已失效', '<h1>授权已失效</h1><p>授权链接已过期，或不是在这个浏览器里发起的。请从 <a href="/auth/login">这里</a> 重新发起。</p>'))
       return
     }
@@ -198,17 +204,26 @@ export function createApp(input: {
       res.status(400).type('html').send(page('授权未完成', `<h1>授权未完成</h1><p>特斯拉返回：${safeError}</p>`))
       return
     }
-    let issued: { userId: string; key: string }
+    let issued: { userId: string; key?: string }
     try {
-      issued = await users.connect(await exchangeCode(config, code, fetcher))
+      issued = await users.connect(await exchangeCode(config, code, fetcher), { rotateKey: flow.rotateKey })
     } catch (failure) {
       const reason = failure instanceof MissingSubjectError ? '无法识别特斯拉账号' : '换取 token 失败'
-      console.error(`[auth] callback failed: ${failure instanceof Error ? failure.name : 'unknown'}`)
+      const cause = failure instanceof Error ? (failure.cause as { code?: unknown } | undefined)?.code : undefined
+      console.error(`[auth] callback failed: ${failure instanceof Error ? failure.name : 'unknown'}${typeof cause === 'string' ? ` cause=${cause}` : ''}`)
       res.status(502).type('html').send(page('授权失败', `<h1>授权失败</h1><p>${reason}，请稍后<a href="/auth/login">重试</a>。</p>`))
       return
     }
     // 旧会话里可能缓存着刷新中的旧 token，换掉。
     sessions.delete(issued.userId)
+    if (!issued.key) {
+      res.set('Cache-Control', 'no-store').type('html').send(page(
+        '已更新授权',
+        `<h1>已更新授权</h1><p>特斯拉授权已经更新，<strong>你原来的个人 Key 继续有效</strong>，Today 等客户端里不用做任何修改。</p>
+<p class="muted">Key 丢了或怀疑泄露？回到<a href="/auth/login">登录页</a>勾选「生成新的个人 Key」再授权一次。</p>`,
+      ))
+      return
+    }
     // 个人 Key 只在这一页出现一次，禁止缓存。
     res.set('Cache-Control', 'no-store').type('html').send(page(
       '已连接特斯拉',
@@ -218,7 +233,7 @@ export function createApp(input: {
 <p>认证方式：Bearer token，值填你的个人 Key：</p>
 <input id="key" readonly value="${escapeHtml(issued.key)}" onclick="this.select()">
 <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('key').value).then(()=>{this.textContent='已复制'})">复制个人 Key</button>
-<p class="warn">这个 Key 只显示这一次，请现在保存好。它能读取你的车辆状态，不要发给别人。重新授权会生成新 Key，旧 Key 随即失效。</p>`,
+<p class="warn">这个 Key 只显示这一次，请现在保存好。它能读取和控制你的车辆，不要发给别人。以后重新授权会沿用这个 Key，不用再改客户端。</p>`,
     ))
   })
 
