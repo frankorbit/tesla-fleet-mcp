@@ -303,5 +303,27 @@ describe('HTTP server', () => {
     expect(res.status).toBe(200)
     expect(await res.text()).toContain('BEGIN PUBLIC KEY')
   })
+
+  it('serves the setup guide with this deployment URLs and hides the video until one is uploaded', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'tesla-guide-'))
+    const video = path.join(dir, 'demo.mp4')
+    const { base } = await start({
+      commandProxyUrl: 'https://127.0.0.1:4443',
+      partnerDomain: 'car.example.com',
+      guideVideoFile: video,
+    })
+
+    const before = await (await fetch(`${base}/guide`)).text()
+    expect(before).toContain('http://localhost:3000/mcp')
+    expect(before).toContain('https://tesla.com/_ak/car.example.com')
+    expect(before).not.toContain('<video')
+    expect((await fetch(`${base}/guide/demo.mp4`)).status).toBe(404)
+
+    await writeFile(video, Buffer.alloc(1000, 1))
+    expect(await (await fetch(`${base}/guide`)).text()).toContain('<video src="/guide/demo.mp4"')
+    const partial = await fetch(`${base}/guide/demo.mp4`, { headers: { Range: 'bytes=0-99' } })
+    expect(partial.status).toBe(206)
+    expect((await partial.arrayBuffer()).byteLength).toBe(100)
+  })
 })
 

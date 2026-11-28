@@ -22,6 +22,7 @@ export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     partnerDomain: undefined,
     publicKeyFile: undefined,
     amapKey: undefined,
+    guideVideoFile: undefined,
     coordinateSystem: 'wgs84',
     telemetry: undefined,
     tokenEncryptionKey: randomBytes(32),

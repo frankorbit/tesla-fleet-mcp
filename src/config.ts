@@ -47,6 +47,8 @@ export interface AppConfig {
   partnerDomain: string | undefined
   /** 应用公钥（PEM）文件；配置后在 /.well-known/appspecific/com.tesla.3p.public-key.pem 发布。 */
   publicKeyFile: string | undefined
+  /** /guide 演示视频路径；默认 DATA_DIR/public/guide-demo.mp4，文件不存在就不显示。 */
+  guideVideoFile: string | undefined
   /** 高德 Web 服务 Key：把车辆坐标换成地名；未配置时只返回坐标。 */
   amapKey: string | undefined
   /** 车辆上报坐标所用坐标系，决定调用高德前是否转换成 GCJ-02。 */
@@ -191,6 +193,7 @@ export function loadConfig(env: Env = process.env, readKeychain: KeychainReader 
     partnerDomain: readEnv(env, 'TESLA_PARTNER_DOMAIN'),
     publicKeyFile: readEnv(env, 'TESLA_PUBLIC_KEY_FILE'),
     amapKey: readEnv(env, 'AMAP_KEY'),
+    guideVideoFile: readEnv(env, 'GUIDE_VIDEO_FILE'),
     coordinateSystem: readEnv(env, 'TESLA_COORDINATE_SYSTEM') === 'gcj02' ? 'gcj02' : 'wgs84',
     telemetry: parseTelemetry(env),
     tokenEncryptionKey: parseEncryptionKey(

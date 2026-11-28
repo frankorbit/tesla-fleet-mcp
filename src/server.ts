@@ -1,6 +1,9 @@
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import express, { type NextFunction, type Request, type Response } from 'express'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import path from 'node:path'
+import { guidePage } from './guide.js'
+import { escapeHtml } from './html.js'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { AppConfig } from './config.js'
 import { createMcpServer } from './mcp.js'
@@ -23,9 +26,7 @@ export function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(left, right)
 }
 
-export function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/gu, (char) => `&#${char.charCodeAt(0)};`)
-}
+export { escapeHtml } from './html.js'
 
 function bearerToken(req: Request): string | undefined {
   // 认证方案名大小写不敏感（RFC 9110），部分客户端会发 `bearer`。
@@ -146,6 +147,25 @@ export function createApp(input: {
 
   app.get('/healthz', (_req, res) => {
     res.json({ ok: true })
+  })
+
+  // 接入指南。演示视频放在持久化磁盘上（可能含车主位置，不进公开仓库），存在时才显示。
+  const guideVideo = config.guideVideoFile ?? path.join(config.dataDir, 'public', 'guide-demo.mp4')
+  app.get('/guide', (_req, res) => {
+    res.type('html').send(guidePage({
+      publicBaseUrl: config.publicBaseUrl,
+      virtualKeyUrl: config.commandProxyUrl ? virtualKeyUrl : undefined,
+      inviteRequired: Boolean(config.inviteCode),
+      hasVideo: existsSync(guideVideo),
+    }))
+  })
+  app.get('/guide/demo.mp4', (_req, res) => {
+    if (!existsSync(guideVideo)) {
+      res.status(404).end()
+      return
+    }
+    // sendFile 支持 Range，手机浏览器拖动进度条时按需加载。
+    res.set('Cache-Control', 'public, max-age=3600').sendFile(guideVideo)
   })
 
   // 特斯拉合作方注册与虚拟钥匙配对都从「合作方域名/.well-known/...」读取应用公钥。
