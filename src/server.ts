@@ -18,6 +18,42 @@ import { MissingSubjectError, type UserStore } from './users/user-store.js'
 const STATE_TTL_MS = 10 * 60 * 1000
 const MAX_CONSUMED_STATES = 1000
 const STATE_COOKIE = 'tfm_oauth_state'
+const AUTH_JOB_COOKIE = 'tfm_auth_job'
+const AUTH_JOB_TTL_MS = 15 * 60 * 1000
+const MAX_AUTH_JOBS = 200
+
+/** 回调后台任务：换 token 并保存授权。 */
+interface AuthJob {
+  status: 'pending' | 'done' | 'failed'
+  createdAt: number
+  issued?: { userId: string; key?: string }
+  reason?: string
+}
+
+/** 清掉超时任务；数量超限时丢最早的，防止被刷爆内存。 */
+function pruneJobs(jobs: Map<string, AuthJob>, now = Date.now()): void {
+  for (const [id, job] of jobs) {
+    if (now - job.createdAt > AUTH_JOB_TTL_MS) jobs.delete(id)
+  }
+  while (jobs.size >= MAX_AUTH_JOBS) {
+    const oldest = jobs.keys().next().value
+    if (oldest === undefined) break
+    jobs.delete(oldest)
+  }
+}
+
+/** 等待页：不依赖 JS，靠 meta refresh 每 2 秒刷新一次。 */
+function pendingPage(seconds: number): string {
+  return page(
+    '正在完成授权',
+    `<style>.spin{width:36px;height:36px;border:4px solid #e4e7ec;border-top-color:#16a34a;border-radius:50%;animation:s 1s linear infinite;margin:24px 0}@keyframes s{to{transform:rotate(360deg)}}</style>
+<h1>正在完成授权</h1>
+<div class="spin" aria-hidden="true"></div>
+<p>正在和特斯拉换取授权，通常需要 10～20 秒，请不要关闭这个页面，完成后会自动显示结果。</p>
+<p class="muted">已等待 ${seconds} 秒</p>`,
+    '<meta http-equiv="refresh" content="2">',
+  )
+}
 
 /** 比较摘要而不是原文，长度不同也走常量时间。 */
 export function safeEqual(a: string, b: string): boolean {
@@ -34,8 +70,8 @@ function bearerToken(req: Request): string | undefined {
   return match?.[1]?.trim()
 }
 
-function page(title: string, body: string): string {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+function page(title: string, body: string, head = ''): string {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">${head}
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title>
 <style>body{font-family:system-ui,sans-serif;max-width:480px;margin:10vh auto;padding:0 16px;line-height:1.6;color:#111}
 input,button{font:inherit;width:100%;box-sizing:border-box;padding:10px;margin-top:8px}
@@ -210,12 +246,19 @@ export function createApp(input: {
     res.redirect(303, buildAuthorizeUrl(config, state))
   })
 
-  app.get('/auth/callback', async (req, res) => {
+  // 回调里的 token 交换要从境外访问 auth.tesla.cn，实测 10～13 秒、偶发 30 秒以上。
+  // 回调先登记一个后台任务并立刻跳到等待页，等待页每 2 秒刷新一次，完成后在同一地址显示结果。
+  // 任务 ID 只放在 HttpOnly Cookie 里，不进 URL；结果（可能含个人 Key）只展示一次。
+  const authJobs = new Map<string, AuthJob>()
+  const jobCookie = (value: string, maxAge: number) =>
+    `${AUTH_JOB_COOKIE}=${value}; Path=/auth/callback; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secureCookie}`
+
+  app.get('/auth/callback', (req, res) => {
     const state = typeof req.query['state'] === 'string' ? req.query['state'] : ''
     const code = typeof req.query['code'] === 'string' ? req.query['code'] : ''
     const error = typeof req.query['error'] === 'string' ? req.query['error'] : ''
     const stateCookie = readCookie(req, STATE_COOKIE)
-    res.set('Set-Cookie', `${STATE_COOKIE}=; Path=/auth/callback; Max-Age=0; HttpOnly; SameSite=Lax${secureCookie}`)
+    res.append('Set-Cookie', `${STATE_COOKIE}=; Path=/auth/callback; Max-Age=0; HttpOnly; SameSite=Lax${secureCookie}`)
     const flow = state ? oauthStates.consume(state, stateCookie) : null
     if (!flow) {
       res.status(400).type('html').send(page('授权已失效', '<h1>授权已失效</h1><p>授权链接已过期，或不是在这个浏览器里发起的。请从 <a href="/auth/login">这里</a> 重新发起。</p>'))
@@ -226,34 +269,65 @@ export function createApp(input: {
       res.status(400).type('html').send(page('授权未完成', `<h1>授权未完成</h1><p>特斯拉返回：${safeError}</p>`))
       return
     }
-    let issued: { userId: string; key?: string }
-    try {
-      issued = await users.connect(await exchangeCode(config, code, fetcher), { rotateKey: flow.rotateKey })
-    } catch (failure) {
-      const reason = failure instanceof MissingSubjectError ? '无法识别特斯拉账号' : '换取 token 失败'
-      const cause = failure instanceof Error ? (failure.cause as { code?: unknown } | undefined)?.code : undefined
-      console.error(`[auth] callback failed: ${failure instanceof Error ? failure.name : 'unknown'}${typeof cause === 'string' ? ` cause=${cause}` : ''}`)
-      res.status(502).type('html').send(page('授权失败', `<h1>授权失败</h1><p>${reason}，请稍后<a href="/auth/login">重试</a>。</p>`))
+
+    pruneJobs(authJobs)
+    const jobId = randomBytes(24).toString('base64url')
+    const job: AuthJob = { status: 'pending', createdAt: Date.now() }
+    authJobs.set(jobId, job)
+    void (async () => {
+      try {
+        const issued = await users.connect(await exchangeCode(config, code, fetcher), { rotateKey: flow.rotateKey })
+        // 旧会话里可能缓存着刷新中的旧 token，换掉。
+        sessions.delete(issued.userId)
+        job.status = 'done'
+        job.issued = issued
+      } catch (failure) {
+        const cause = failure instanceof Error ? (failure.cause as { code?: unknown } | undefined)?.code : undefined
+        console.error(`[auth] callback failed: ${failure instanceof Error ? failure.name : 'unknown'}${typeof cause === 'string' ? ` cause=${cause}` : ''}`)
+        job.status = 'failed'
+        job.reason = failure instanceof MissingSubjectError ? '无法识别特斯拉账号' : '换取 token 失败'
+      }
+    })()
+    res.append('Set-Cookie', jobCookie(jobId, AUTH_JOB_TTL_MS / 1000))
+    // 跳转后地址栏里不再带授权码。
+    res.redirect(303, '/auth/callback/result')
+  })
+
+  app.get('/auth/callback/result', (req, res) => {
+    res.set('Cache-Control', 'no-store')
+    const jobId = readCookie(req, AUTH_JOB_COOKIE)
+    const job = jobId ? authJobs.get(jobId) : undefined
+    if (!jobId || !job) {
+      res.status(400).type('html').send(page('授权已失效', '<h1>授权已失效</h1><p>这次授权已经结束或超时。请从 <a href="/auth/login">这里</a> 重新发起。</p>'))
       return
     }
-    // 旧会话里可能缓存着刷新中的旧 token，换掉。
-    sessions.delete(issued.userId)
-    if (!issued.key) {
-      res.set('Cache-Control', 'no-store').type('html').send(page(
+    if (job.status === 'pending') {
+      const seconds = Math.round((Date.now() - job.createdAt) / 1000)
+      res.type('html').send(pendingPage(seconds))
+      return
+    }
+    // 结果只展示一次：取走后删除任务并清掉 Cookie。
+    authJobs.delete(jobId)
+    res.append('Set-Cookie', jobCookie('', 0))
+    if (job.status === 'failed' || !job.issued) {
+      res.status(502).type('html').send(page('授权失败', `<h1>授权失败</h1><p>${job.reason ?? '换取 token 失败'}，请稍后<a href="/auth/login">重试</a>。</p>`))
+      return
+    }
+    if (!job.issued.key) {
+      res.type('html').send(page(
         '已更新授权',
         `<h1>已更新授权</h1><p>特斯拉授权已经更新，<strong>你原来的个人 Key 继续有效</strong>，Today 等客户端里不用做任何修改。</p>
 <p class="muted">Key 丢了或怀疑泄露？回到<a href="/auth/login">登录页</a>勾选「生成新的个人 Key」再授权一次。</p>`,
       ))
       return
     }
-    // 个人 Key 只在这一页出现一次，禁止缓存。
-    res.set('Cache-Control', 'no-store').type('html').send(page(
+    res.type('html').send(page(
       '已连接特斯拉',
       `<h1>已连接特斯拉</h1>
 <p>在 Today 里添加自定义连接器，按下面填写：</p>
 <p>地址<br><code>${escapeHtml(mcpUrl)}</code></p>
 <p>认证方式：Bearer token，值填你的个人 Key：</p>
-<input id="key" readonly value="${escapeHtml(issued.key)}" onclick="this.select()">
+<input id="key" readonly value="${escapeHtml(job.issued.key)}" onclick="this.select()">
 <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('key').value).then(()=>{this.textContent='已复制'})">复制个人 Key</button>
 <p class="warn">这个 Key 只显示这一次，请现在保存好。它能读取和控制你的车辆，不要发给别人。以后重新授权会沿用这个 Key，不用再改客户端。</p>`,
     ))

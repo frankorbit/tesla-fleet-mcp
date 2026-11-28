@@ -24,13 +24,10 @@ export function guidePage(options: GuideOptions): string {
   <video src="/guide/demo.mp4" controls playsinline muted preload="metadata"></video>
 </section>`
     : ''
-  // 现在大多数车主用手机钥匙：手机钥匙在车旁时 App 里确认即可，钥匙卡只是备用路径。
+  // 现在大多数车主用手机钥匙：在 App 里确认即可（实测不用到车旁），钥匙卡只是备用路径。
   const keyStep = options.virtualKeyUrl
-    ? `<div class="tip"><strong>手机就是车钥匙？在 App 里点确认就完成了，不用刷卡。</strong>
-    <ol>
-      <li>拿着这部手机走到车旁，打开蓝牙。</li>
-      <li>用手机打开 ${link(options.virtualKeyUrl)}，跳到特斯拉 App 后点确认。</li>
-    </ol></div>
+    ? `<div class="tip"><strong>手机就是车钥匙？不用刷卡，也不用到车旁。</strong>
+    <p>用这部手机打开 ${link(options.virtualKeyUrl)}，跳到特斯拉 App 后点确认就完成了。</p></div>
     <p class="muted">没有设置手机钥匙？同样打开上面的链接，然后按车机屏幕提示把钥匙卡放到中控台刷一下。</p>
     <p class="muted">验证：车机「控制 → 锁」的钥匙列表里出现新钥匙，就说明配对成功。</p>`
     : '<p class="muted">这台服务没有开启控车，不需要配对。</p>'
@@ -58,7 +55,7 @@ a{color:var(--accent);word-break:break-all}
 .tag{display:inline-block;font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:0 8px;margin-left:6px}
 video{width:100%;max-height:70vh;border-radius:12px;background:#000;margin:4px 0 12px}
 .tip{border:1px solid var(--accent);background:color-mix(in srgb,var(--accent) 10%,transparent);border-radius:10px;padding:10px 12px;margin:8px 0 10px}
-.tip ol{margin:6px 0 2px}
+.tip p{margin:6px 0 2px}
 dt{font-weight:600;margin-top:10px}
 dd{margin:2px 0 0;color:var(--muted)}
 </style></head><body><main>

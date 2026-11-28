@@ -177,7 +177,8 @@ describe('TelemetryStore and receiver', () => {
     expect(drives[0]?.distanceKm).toBeCloseTo(4.83, 2)
 
     const raw = await readFile(path.join(dir, 'telemetry', USER, 'drives.log'), 'utf8')
-    expect(raw).not.toContain('121')
+    // base64 密文里不会出现小数点，带小数点的坐标出现就说明明文泄露。
+    expect(raw).not.toContain('31.03')
     expect(raw).not.toContain(VIN)
 
     await store.removeUser(USER)

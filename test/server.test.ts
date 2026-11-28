@@ -62,14 +62,27 @@ async function beginLogin(base: string, fields: Record<string, string> = {}) {
 }
 
 function callback(base: string, query: string, cookie: string) {
-  return fetch(`${base}/auth/callback?${query}`, { headers: cookie ? { Cookie: cookie } : {} })
+  return fetch(`${base}/auth/callback?${query}`, { headers: cookie ? { Cookie: cookie } : {}, redirect: 'manual' })
+}
+
+/** 回调先跳到等待页，后台换完 token 后同一地址显示结果；轮询直到不再是等待页。 */
+async function finishCallback(base: string, callbackRes: Response) {
+  const jobCookie = (callbackRes.headers.getSetCookie().find((item) => item.startsWith('tfm_auth_job=')) ?? '')
+    .split(';')[0] ?? ''
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const res = await fetch(`${base}/auth/callback/result`, { headers: { Cookie: jobCookie } })
+    const html = await res.text()
+    if (!html.includes('正在完成授权')) return { res, html, jobCookie }
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  throw new Error('callback did not finish')
 }
 
 /** 走完整授权流程，从成功页里取出个人 Key。 */
 async function signIn(base: string, code: string, fields: Record<string, string> = {}) {
   const { state, cookie } = await beginLogin(base, fields)
-  const res = await callback(base, `state=${state}&code=${code}`, cookie)
-  const html = await res.text()
+  const callbackRes = await callback(base, `state=${state}&code=${code}`, cookie)
+  const { res, html } = await finishCallback(base, callbackRes)
   return { res, html, key: /value="(tfm_[\w-]+)"/u.exec(html)?.[1] ?? '' }
 }
 
@@ -159,7 +172,7 @@ describe('HTTP server', () => {
     // 篡改签名。
     expect((await callback(base, `state=${state}&code=code-a`, `${cookie.slice(0, -2)}xx`)).status).toBe(400)
 
-    expect((await callback(base, `state=${state}&code=code-a`, cookie)).status).toBe(200)
+    expect((await callback(base, `state=${state}&code=code-a`, cookie)).status).toBe(303)
     expect((await callback(base, `state=${state}&code=code-a`, cookie)).status).toBe(400)
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
@@ -168,7 +181,9 @@ describe('HTTP server', () => {
     const { base } = await start()
     const mine = await beginLogin(base)
     for (let i = 0; i < 600; i += 1) await fetch(`${base}/auth/login`, form({}))
-    expect((await callback(base, `state=${mine.state}&code=code-a`, mine.cookie)).status).toBe(200)
+    const res = await callback(base, `state=${mine.state}&code=code-a`, mine.cookie)
+    expect(res.status).toBe(303)
+    expect((await finishCallback(base, res)).html).toContain('已连接特斯拉')
   })
 
   it('escapes the upstream error code on the callback page', async () => {
@@ -324,6 +339,49 @@ describe('HTTP server', () => {
     const partial = await fetch(`${base}/guide/demo.mp4`, { headers: { Range: 'bytes=0-99' } })
     expect(partial.status).toBe(206)
     expect((await partial.arrayBuffer()).byteLength).toBe(100)
+  })
+
+  it('shows a waiting page while the token exchange runs, then the result once', async () => {
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tesla = fakeTesla()
+    const slow = vi.fn<Fetch>(async (input, init) => {
+      if (String(input).endsWith('/oauth2/v3/token')) await gate
+      return tesla(input, init)
+    })
+    const { base } = await start({}, slow)
+    const { state, cookie } = await beginLogin(base)
+    const callbackRes = await callback(base, `state=${state}&code=code-a`, cookie)
+    expect(callbackRes.status).toBe(303)
+    expect(callbackRes.headers.get('location')).toBe('/auth/callback/result')
+    const jobCookie = (callbackRes.headers.getSetCookie().find((item) => item.startsWith('tfm_auth_job=')) ?? '').split(';')[0] ?? ''
+
+    const waiting = await fetch(`${base}/auth/callback/result`, { headers: { Cookie: jobCookie } })
+    const waitingHtml = await waiting.text()
+    expect(waitingHtml).toContain('正在完成授权')
+    expect(waitingHtml).toContain('<meta http-equiv="refresh" content="2">')
+    expect(waiting.headers.get('cache-control')).toBe('no-store')
+
+    release()
+    const done = await finishCallback(base, callbackRes)
+    expect(done.html).toMatch(/value="tfm_[\w-]+"/u)
+    // 结果只展示一次；没有任务 Cookie 也看不到。
+    expect((await fetch(`${base}/auth/callback/result`, { headers: { Cookie: jobCookie } })).status).toBe(400)
+    expect((await fetch(`${base}/auth/callback/result`)).status).toBe(400)
+  })
+
+  it('shows the failure page when the token exchange fails', async () => {
+    const tesla = fakeTesla()
+    const failing = vi.fn<Fetch>(async (input, init) =>
+      String(input).endsWith('/oauth2/v3/token') ? json(503) : tesla(input, init)
+    )
+    const { base } = await start({}, failing)
+    const { state, cookie } = await beginLogin(base)
+    const { res, html } = await finishCallback(base, await callback(base, `state=${state}&code=code-a`, cookie))
+    expect(res.status).toBe(502)
+    expect(html).toContain('授权失败')
   })
 })
 
