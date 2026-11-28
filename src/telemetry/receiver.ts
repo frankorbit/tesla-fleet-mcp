@@ -2,9 +2,10 @@ import { type ChildProcess, spawn } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
+import type { AmapGeocoder } from '../geo/amap.js'
 import { parseLogLine, parsePayload } from './fields.js'
 import type { TelemetryStore } from './store.js'
-import { type TrackerOutput, TripTracker } from './trips.js'
+import { type ChargeSession, type Drive, type TrackerOutput, TripTracker } from './trips.js'
 
 const RESTART_DELAY_MS = 5_000
 const SWEEP_INTERVAL_MS = 60_000
@@ -22,6 +23,25 @@ export function summarizeProblem(line: string): string | undefined {
   if (entry.level !== 'error' && entry.level !== 'warning' && entry.level !== 'fatal') return undefined
   const text = (value: unknown) => (typeof value === 'string' ? value.replace(/\b[A-HJ-NPR-Z0-9]{17}\b/gu, '***').slice(0, 160) : '')
   return [entry.level, text(entry.msg), text(entry.error)].filter(Boolean).join(' ')
+}
+
+/** 给行程起终点补地名（已有地名的不重复查）。 */
+export async function namePlaces(drive: Drive, geocoder: AmapGeocoder): Promise<Drive> {
+  const [start, end] = await Promise.all([
+    drive.start.name ? undefined : geocoder.reverse(drive.start.lat, drive.start.lon),
+    drive.end.name ? undefined : geocoder.reverse(drive.end.lat, drive.end.lon),
+  ])
+  return {
+    ...drive,
+    start: start ? { ...drive.start, name: start.name } : drive.start,
+    end: end ? { ...drive.end, name: end.name } : drive.end,
+  }
+}
+
+export async function nameChargePlace(charge: ChargeSession, geocoder: AmapGeocoder): Promise<ChargeSession> {
+  if (charge.location.name) return charge
+  const place = await geocoder.reverse(charge.location.lat, charge.location.lon)
+  return place ? { ...charge, location: { ...charge.location, name: place.name } } : charge
 }
 
 export interface TelemetrySettings {
@@ -44,7 +64,13 @@ export class TelemetryReceiver {
   private readonly tracker = new TripTracker()
 
   constructor(
-    private readonly options: { binary: string; tlsDir: string; port: number; store: TelemetryStore },
+    private readonly options: {
+      binary: string
+      tlsDir: string
+      port: number
+      store: TelemetryStore
+      geocoder?: AmapGeocoder | undefined
+    },
   ) {}
 
   /** 读取 entrypoint 生成的 CA，供下发配置使用。 */
@@ -131,15 +157,18 @@ export class TelemetryReceiver {
     child.on('error', (error) => console.error(`[telemetry] failed to start fleet-telemetry: ${error.name}`))
   }
 
-  /** 行程/充电结束时落盘到开通这辆车的车主名下；没人开通的 VIN 直接丢弃。 */
+  /** 行程/充电结束时补上地名，落盘到开通这辆车的车主名下；没人开通的 VIN 直接丢弃。 */
   private async persist(output: TrackerOutput): Promise<void> {
+    const geocoder = this.options.geocoder
     for (const drive of output.drives) {
       const owner = await this.options.store.ownerOf(drive.vin)
-      if (owner) await this.options.store.appendDrive(owner, drive)
+      if (!owner) continue
+      await this.options.store.appendDrive(owner, geocoder ? await namePlaces(drive, geocoder) : drive)
     }
     for (const charge of output.charges) {
       const owner = await this.options.store.ownerOf(charge.vin)
-      if (owner) await this.options.store.appendCharge(owner, charge)
+      if (!owner) continue
+      await this.options.store.appendCharge(owner, geocoder ? await nameChargePlace(charge, geocoder) : charge)
     }
   }
 }

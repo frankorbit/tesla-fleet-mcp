@@ -47,6 +47,10 @@ export interface AppConfig {
   partnerDomain: string | undefined
   /** 应用公钥（PEM）文件；配置后在 /.well-known/appspecific/com.tesla.3p.public-key.pem 发布。 */
   publicKeyFile: string | undefined
+  /** 高德 Web 服务 Key：把车辆坐标换成地名；未配置时只返回坐标。 */
+  amapKey: string | undefined
+  /** 车辆上报坐标所用坐标系，决定调用高德前是否转换成 GCJ-02。 */
+  coordinateSystem: 'wgs84' | 'gcj02'
   /** 行程记录（Fleet Telemetry）：车辆连接的主机名、端口与 TLS 目录；未配置时不启用。 */
   telemetry: { hostname: string; port: number; tlsDir: string; binary: string } | undefined
   /** 设置后，车主必须输入邀请码才能发起授权；不设则任何特斯拉车主都能自助接入。 */
@@ -186,6 +190,8 @@ export function loadConfig(env: Env = process.env, readKeychain: KeychainReader 
     commandProxyUrl: commandProxyUrl ? parseHttpsUrl('TESLA_COMMAND_PROXY_URL', commandProxyUrl) : undefined,
     partnerDomain: readEnv(env, 'TESLA_PARTNER_DOMAIN'),
     publicKeyFile: readEnv(env, 'TESLA_PUBLIC_KEY_FILE'),
+    amapKey: readEnv(env, 'AMAP_KEY'),
+    coordinateSystem: readEnv(env, 'TESLA_COORDINATE_SYSTEM') === 'gcj02' ? 'gcj02' : 'wgs84',
     telemetry: parseTelemetry(env),
     tokenEncryptionKey: parseEncryptionKey(
       requireEnv(env, 'TOKEN_ENCRYPTION_KEY', 'Run `npm run setup` to generate one.'),

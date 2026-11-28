@@ -21,6 +21,8 @@ export function testConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     commandProxyUrl: undefined,
     partnerDomain: undefined,
     publicKeyFile: undefined,
+    amapKey: undefined,
+    coordinateSystem: 'wgs84',
     telemetry: undefined,
     tokenEncryptionKey: randomBytes(32),
     ...overrides,

@@ -1,3 +1,4 @@
+import type { AmapGeocoder } from './geo/amap.js'
 import { type FleetClient, TeslaApiError, type TeslaVehicleData, type TeslaVehicleSummary } from './tesla/fleet-client.js'
 
 const KM_PER_MILE = 1.609344
@@ -253,7 +254,7 @@ type Freshness = 'auto' | 'cached'
 export async function getVehicleStatus(
   client: FleetClient,
   args: { vin?: string | undefined; freshness?: Freshness | undefined },
-  options: { loginUrl?: string } = {},
+  options: { loginUrl?: string | undefined; geocoder?: AmapGeocoder | undefined } = {},
 ) {
   const resolved = await resolveVin(client, args.vin)
   if (!resolved.ok) return resolved.result
@@ -269,8 +270,15 @@ export async function getVehicleStatus(
   const scopeNote = includeLocation
     ? []
     : [missingPermissionNote('Location', 'vehicle_location', 'location', options.loginUrl)]
-  const respond = (source: 'live' | 'cached', data: TeslaVehicleData) => {
+  const respond = async (source: 'live' | 'cached', data: TeslaVehicleData) => {
     const projected = projectVehicleStatus(data)
+    // 有高德 Key 时给位置补上地名，模型就不用自己猜坐标在哪。
+    const place = options.geocoder && projected.location
+      ? await options.geocoder.reverse(projected.location.latitude, projected.location.longitude)
+      : undefined
+    const location = place && projected.location
+      ? { ...projected.location, place: place.name, ...(place.address ? { address: place.address } : {}) }
+      : projected.location
     const notes = [...scopeNote]
     if (source === 'cached') {
       // 按这次实际缺了什么生成提示，不同地区、固件的缓存内容不一样。
@@ -287,6 +295,7 @@ export async function getVehicleStatus(
       ...base,
       source,
       ...projected,
+      ...(location ? { location } : {}),
       details: vehicleDetails(data),
       ...(notes.length ? { notes } : {}),
     }

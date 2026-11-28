@@ -26,8 +26,8 @@ export interface Drive {
   startedAt: string
   endedAt: string
   durationMin: number
-  start: { lat?: number | undefined; lon?: number | undefined }
-  end: { lat?: number | undefined; lon?: number | undefined }
+  start: { lat?: number | undefined; lon?: number | undefined; name?: string | undefined }
+  end: { lat?: number | undefined; lon?: number | undefined; name?: string | undefined }
   destination?: string | undefined
   distanceKm: number
   avgSpeedKmh: number
@@ -50,7 +50,7 @@ export interface ChargeSession {
   startedAt: string
   endedAt: string
   durationMin: number
-  location: { lat?: number | undefined; lon?: number | undefined }
+  location: { lat?: number | undefined; lon?: number | undefined; name?: string | undefined }
   isDc: boolean
   socStart?: number | undefined
   socEnd?: number | undefined

@@ -1,7 +1,8 @@
 import { type FleetClient, TeslaApiError } from '../tesla/fleet-client.js'
 import { resolveVin } from '../tools.js'
 import { TELEMETRY_FIELDS } from './fields.js'
-import type { TelemetrySettings } from './receiver.js'
+import type { AmapGeocoder } from '../geo/amap.js'
+import { nameChargePlace, namePlaces, type TelemetrySettings } from './receiver.js'
 import type { TelemetryStore } from './store.js'
 import type { Drive } from './trips.js'
 
@@ -13,6 +14,8 @@ export interface TripContext {
   settings: TelemetrySettings
   userId: string
   virtualKeyUrl?: string | undefined
+  /** 配置了高德 Key 时，给开通前记录的、或当时没查到地名的记录补地名。 */
+  geocoder?: AmapGeocoder | undefined
 }
 
 /** 开通行程记录：确认虚拟钥匙已配对 → 经签名代理下发推送配置 → 记录 VIN 归属。 */
@@ -92,20 +95,26 @@ function summarizeDrive({ route: _route, ...drive }: Drive) {
   return drive
 }
 
+async function named(ctx: TripContext, drive: Drive): Promise<Drive> {
+  return ctx.geocoder ? namePlaces(drive, ctx.geocoder) : drive
+}
+
 export async function getRecentTrips(ctx: TripContext, args: { limit?: number | undefined }) {
   const drives = await ctx.store.recentDrives(ctx.userId, Math.min(args.limit ?? 10, 50))
   if (drives.length === 0) return { trips: [], hint: await emptyHint(ctx) }
-  return { trips: drives.map(summarizeDrive) }
+  return { trips: (await Promise.all(drives.map((drive) => named(ctx, drive)))).map(summarizeDrive) }
 }
 
 export async function getTripDetail(ctx: TripContext, args: { trip_id: string }) {
   const drive = await ctx.store.findDrive(ctx.userId, args.trip_id)
-  return drive ?? { error: 'not_found', hint: 'Use get_recent_trips to find a trip id.' }
+  return drive ? named(ctx, drive) : { error: 'not_found', hint: 'Use get_recent_trips to find a trip id.' }
 }
 
 export async function getChargingSessions(ctx: TripContext, args: { limit?: number | undefined }) {
   const charges = await ctx.store.recentCharges(ctx.userId, Math.min(args.limit ?? 10, 50))
-  return charges.length ? { sessions: charges } : { sessions: [], hint: await emptyHint(ctx) }
+  if (charges.length === 0) return { sessions: [], hint: await emptyHint(ctx) }
+  const geocoder = ctx.geocoder
+  return { sessions: geocoder ? await Promise.all(charges.map((charge) => nameChargePlace(charge, geocoder))) : charges }
 }
 
 async function emptyHint(ctx: TripContext): Promise<string> {

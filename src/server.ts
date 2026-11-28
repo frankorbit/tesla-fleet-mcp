@@ -7,6 +7,7 @@ import { createMcpServer } from './mcp.js'
 import { FleetClient } from './tesla/fleet-client.js'
 import { buildAuthorizeUrl, exchangeCode, type Fetch } from './tesla/oauth.js'
 import { TeslaSession } from './tesla/session.js'
+import type { AmapGeocoder } from './geo/amap.js'
 import type { TelemetrySettings } from './telemetry/receiver.js'
 import type { TelemetryStore } from './telemetry/store.js'
 import { MissingSubjectError, type UserStore } from './users/user-store.js'
@@ -101,8 +102,9 @@ export function createApp(input: {
   users: UserStore
   fetcher?: Fetch
   telemetry?: { store: TelemetryStore; settings: TelemetrySettings }
+  geocoder?: AmapGeocoder
 }) {
-  const { config, users, telemetry } = input
+  const { config, users, telemetry, geocoder } = input
   const fetcher = input.fetcher ?? fetch
   // state 签名密钥由 token 加密密钥派生，不需要额外配置。
   const oauthStates = new OAuthStates(
@@ -290,7 +292,8 @@ export function createApp(input: {
     const server = createMcpServer(client, {
       loginUrl,
       virtualKeyUrl,
-      ...(telemetry ? { trips: { ...telemetry, userId, virtualKeyUrl } } : {}),
+      geocoder,
+      ...(telemetry ? { trips: { ...telemetry, userId, virtualKeyUrl, geocoder } } : {}),
     })
     // 不传 sessionIdGenerator 即无状态模式（等同 SDK 文档里的 `sessionIdGenerator: undefined`）。
     const transport = new StreamableHTTPServerTransport({})

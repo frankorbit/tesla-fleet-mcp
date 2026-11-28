@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import type { AmapGeocoder } from './geo/amap.js'
 import { COMMAND_TOOLS, commandToolInputSchema, isVirtualKeyError, runVehicleCommand, wakeVehicle } from './commands.js'
 import {
   enableTripRecording,
@@ -40,6 +41,8 @@ interface ServerOptions {
   loginUrl: string
   /** 虚拟钥匙配对链接；控车被车辆拒绝时提示车主配对。 */
   virtualKeyUrl?: string | undefined
+  /** 高德逆地理编码；配置后位置、行程起终点和充电地点都带地名。 */
+  geocoder?: AmapGeocoder | undefined
   /** 行程记录（Fleet Telemetry）已启用时提供，按当前车主隔离。 */
   trips?: TripContext | undefined
 }
@@ -118,7 +121,7 @@ export function createMcpServer(client: FleetClient, options: ServerOptions): Mc
     'get_vehicle_status',
     {
       description:
-        "Read everything Tesla reports about a vehicle: battery, range (km), charging details, cabin climate and seat heaters, location, speed and gear, odometer (km), software version and pending update, tire pressures (bar), locks, doors, windows, trunks, sentry mode and vehicle configuration. The top level is a summary; `details` holds every field per section (snake_case, ranges in km, times in ISO). Never wakes the vehicle: if it is online the data is live, otherwise it is the last report, which may be hours old, so mention updatedAt. The last report may omit location, odometer and configuration. When source is 'unavailable', say the vehicle is asleep or offline with no recent data. Follow any `notes`. If the result has error 'vehicle_required', ask which vehicle and pass its VIN.",
+        "Read everything Tesla reports about a vehicle: battery, range (km), charging details, cabin climate and seat heaters, location (location.place is the place name when available; prefer it over coordinates), speed and gear, odometer (km), software version and pending update, tire pressures (bar), locks, doors, windows, trunks, sentry mode and vehicle configuration. The top level is a summary; `details` holds every field per section (snake_case, ranges in km, times in ISO). Never wakes the vehicle: if it is online the data is live, otherwise it is the last report, which may be hours old, so mention updatedAt. The last report may omit location, odometer and configuration. When source is 'unavailable', say the vehicle is asleep or offline with no recent data. Follow any `notes`. If the result has error 'vehicle_required', ask which vehicle and pass its VIN.",
       inputSchema: {
         vin: vinInput,
         freshness: z.enum(['auto', 'cached']).describe(
@@ -127,7 +130,7 @@ export function createMcpServer(client: FleetClient, options: ServerOptions): Mc
       },
       annotations: readOnly,
     },
-    (args) => run('get_vehicle_status', options, () => getVehicleStatus(client, args, { loginUrl })),
+    (args) => run('get_vehicle_status', options, () => getVehicleStatus(client, args, { loginUrl, geocoder: options.geocoder })),
   )
 
   server.registerTool(
@@ -246,7 +249,7 @@ function registerTripTools(server: McpServer, client: FleetClient, options: Serv
     'get_recent_trips',
     {
       description:
-        "List the owner's recent drives, newest first: start and end time and coordinates, navigation destination, distance (km), duration, average and max speed, battery and range change, energy used, regenerated energy, consumption (Wh/km) and average temperatures. Use get_trip_detail for the route. Coordinates are latitude/longitude; turn them into place names if you can.",
+        "List the owner's recent drives, newest first: start and end time and coordinates, navigation destination, distance (km), duration, average and max speed, battery and range change, energy used, regenerated energy, consumption (Wh/km) and average temperatures. Use get_trip_detail for the route. start.name and end.name are place names (district + landmark + road) when available; always prefer them over raw coordinates when talking to the user.",
       inputSchema: { limit },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },

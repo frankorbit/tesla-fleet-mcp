@@ -40,7 +40,7 @@ export interface TelemetrySample {
   lon?: number
   heading?: number
   odometerKm?: number
-  /** 电池功率（kW），正值放电，负值充电/动能回收。 */
+  /** 电池功率（kW），正值放电（驱动），负值充电/动能回收。 */
   powerKw?: number
   soc?: number
   energyRemainingKwh?: number
@@ -111,7 +111,8 @@ export function parsePayload(data: Record<string, unknown>): TelemetrySample | n
   set('lon', num(location?.longitude))
   set('heading', num(data['GpsHeading']))
   set('odometerKm', odometer === undefined ? undefined : round(odometer * KM_PER_MILE, 2))
-  set('powerKw', voltage === undefined || current === undefined ? undefined : round((voltage * current) / 1000, 2))
+  // 实车核对（2026-11-27 行程）：PackCurrent 放电为负、充电/回收为正，取反后统一成「正值=放电」。
+  set('powerKw', voltage === undefined || current === undefined ? undefined : round(-(voltage * current) / 1000, 2))
   set('soc', num(data['Soc']) ?? num(data['BatteryLevel']))
   set('energyRemainingKwh', num(data['EnergyRemaining']))
   set('rangeKm', range === undefined ? undefined : round(range * KM_PER_MILE))
@@ -123,7 +124,9 @@ export function parsePayload(data: Record<string, unknown>): TelemetrySample | n
   set('acChargingEnergyKwh', num(data['ACChargingEnergyIn']))
   set('dcChargingEnergyKwh', num(data['DCChargingEnergyIn']))
   set('fastChargerPresent', bool(data['FastChargerPresent']))
-  set('destination', typeof data['DestinationName'] === 'string' && data['DestinationName'] ? data['DestinationName'] : undefined)
+  // 没设导航时车辆上报 "<invalid>"。
+  const destination = data['DestinationName']
+  set('destination', typeof destination === 'string' && destination && !/^<.*>$/u.test(destination) ? destination : undefined)
   return sample
 }
 
